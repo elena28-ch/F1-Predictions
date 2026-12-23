@@ -143,6 +143,14 @@ const RETIRED_ROUND = 1000; // Runden ab hier: aus dem Kalender gefallene Rennen
 // WM-Punkte seit 2025 (kein Punkt für die schnellste Runde). Nur für den Verlauf in den Statistiken.
 const WM_POINTS = { race: [25, 18, 15, 12, 10, 8, 6, 4, 2, 1], sprint: [8, 7, 6, 5, 4, 3, 2, 1] };
 
+const LINEUP_SIZE = 22; // Fahrer im offiziellen Saisonstart-Line-up
+const TIP_PLACES = { drivers: LINEUP_SIZE, constructors: 3 }; // Anzahl Plätze im Saison-Tipp
+
+// «Who loses seat?» liegt als eigener Eintrag mit diesem Typ in bold_predictions.
+const SEAT_TITLE = 'Who loses seat?';
+const SEAT_TYPE = 'loses_seat';
+const SEAT_NOBODY = 'nobody';
+
 // =====================================================================
 // 2. ZUSTAND
 // =====================================================================
@@ -325,8 +333,7 @@ const shortOf = (id) => (id ? driver(id)?.family || team(id)?.name || prettyId(i
 const colorOf = (id) => TEAM_COLORS[driver(id)?.team || id] || '#6b6b7b';
 const bar = (id) => `<span class="inline-block w-1 h-[1em] rounded-sm align-[-0.12em] mr-2 shrink-0" style="background:${colorOf(id)}"></span>&#8288;`;
 
-function driverOptions(selected, labelExtra = () => '') {
-  const list = entrants('drivers');
+function driverOptions(selected, labelExtra = () => '', list = entrants('drivers')) {
   const known = !selected || list.some((d) => d.id === selected);
   return `<option value="">– wählen –</option>`
     + (known ? '' : `<option value="${esc(selected)}" selected>${esc(prettyId(selected))}</option>`)
@@ -347,6 +354,64 @@ function anyOptions(selected) {
     + `<optgroup label="Fahrer">${entrants('drivers').map(opt).join('')}</optgroup>`
     + `<optgroup label="Teams">${entrants('constructors').map(opt).join('')}</optgroup>`;
 }
+
+// ---------- Offizielles Saisonstart-Line-up ----------
+// Bestätigte Line-ups liegen in app_settings.scoring_rules.start_lineups, z. B. { "2026": ["norris", …] }.
+// Solange nichts bestätigt ist, gilt der automatische Vorschlag.
+function savedLineup() {
+  const ids = S.settings.scoring_rules?.start_lineups?.[S.settings.active_season];
+  return Array.isArray(ids) && ids.length === LINEUP_SIZE && new Set(ids).size === LINEUP_SIZE ? ids : null;
+}
+
+function suggestedLineup() {
+  const all = entrants('drivers').map((d) => d.id);
+  const first = S.races.find((r) => r.round === 1);
+  if (!hasResult(first)) return { ids: all.slice(0, LINEUP_SIZE), source: 'list', filled: 0 };
+  // Zuerst alle aus dem Rennen, dann wer nur im Qualifying gefahren ist (z. B. nicht gestartet)
+  const ran = [...new Set([...res(first).race, ...(res(first).qualifying || [])].map((x) => x.id))].slice(0, LINEUP_SIZE);
+  const ids = [...new Set([...ran, ...all])].slice(0, LINEUP_SIZE);
+  return { ids, source: 'round1', filled: ids.length - ran.length };
+}
+
+function lineup() {
+  const saved = savedLineup();
+  const base = saved ? { ids: saved, source: 'saved', filled: 0 } : suggestedLineup();
+  const order = new Map(entrants('drivers').map((d, i) => [d.id, i]));
+  const ids = [...base.ids].sort((a, b) => (order.get(a) ?? 999) - (order.get(b) ?? 999));
+  // Mit weniger als 22 bekannten Fahrern wird nichts gefiltert, sonst gingen gültige Tipps verloren.
+  return { ...base, ids, complete: ids.length === LINEUP_SIZE };
+}
+const driverInfo = (id) => driver(id) || { id, name: prettyId(id), team: '' };
+const lineupDrivers = () => lineup().ids.map(driverInfo);
+
+function lineupStatus() {
+  const l = lineup();
+  if (l.source === 'saved') return { ok: true, text: `Bestätigt: ${LINEUP_SIZE} Fahrer.` };
+  if (!l.ids.length) return { ok: false, text: 'Die Fahrerliste fehlt noch. Synchronisiere zuerst mit Jolpica.' };
+  if (!l.complete) return { ok: false, text: `Erst ${l.ids.length} von ${LINEUP_SIZE} Fahrern bekannt. Synchronisiere später nochmals.` };
+  if (l.source === 'round1') return { ok: false, text: `Vorschlag aus Runde 1${l.filled ? `, ${l.filled} aus der Fahrerliste ergänzt` : ''}. Bitte prüfen und bestätigen.` };
+  return { ok: false, text: 'Vorläufiger Vorschlag aus der Fahrerliste, weil Runde 1 noch nicht gefahren ist. Bitte prüfen und bestätigen.' };
+}
+
+// Streicht alle Fahrer ausserhalb des Start-Line-ups und nummeriert die übrigen lückenlos neu.
+function cleanDriverTable(list) {
+  const { ids, complete } = lineup();
+  const sorted = [...list].sort((a, b) => a.pos - b.pos);
+  if (!complete) return { rows: sorted.map((x) => ({ id: x.id, pos: x.pos, official: x.pos })), removed: [], complete };
+  const allowed = new Set(ids);
+  return {
+    rows: sorted.filter((x) => allowed.has(x.id)).map((x, i) => ({ id: x.id, pos: i + 1, official: x.pos })),
+    removed: sorted.filter((x) => !allowed.has(x.id)),
+    complete,
+  };
+}
+
+// ---------- «Who loses seat?» ----------
+const isSeat = (b) => b?.type === SEAT_TYPE;
+const seatOf = (pred) => (pred?.bold_predictions || []).find(isSeat) || null;
+const boldOf = (pred) => (pred?.bold_predictions || []).filter((b) => !isSeat(b));
+const seatName = (id) => (id === SEAT_NOBODY ? 'Niemand' : nameOf(id));
+const seatHtml = (b) => `${b.driver === SEAT_NOBODY ? '' : bar(b.driver)}${esc(seatName(b.driver))}`;
 
 // ---------- Sperren (gleiche Logik wie die Trigger im SQL-Schema) ----------
 function raceLocks(race) {
@@ -424,20 +489,27 @@ function raceScore(race, userId) {
   return { pred, rows, open, ...applyOverrides(userId, race.round, sum(rows.map((r) => r.points || 0))) };
 }
 
-// Vergleicht immer mit der Position in der GESAMTEN WM-Tabelle.
+// Fahrer: Vergleich mit der auf das Start-Line-up bereinigten WM-Tabelle.
+// Teams: Vergleich mit der GESAMTEN offiziellen WM-Tabelle, auch wenn nur die Top 3 getippt werden.
 function evalRanking(ranking, type, list = listOf(type)) {
   const exact = Number(S.settings.scoring_rules?.seasonal_exact_position ?? 2);
   const near = Number(S.settings.scoring_rules?.seasonal_off_by_one ?? 1);
-  return (ranking || []).map((id, i) => {
+  const { ids, complete } = lineup();
+  const table = type === 'drivers' ? cleanDriverTable(list).rows : list;
+  // Ältere Tipps können mehr Plätze enthalten: Überzählige zählen nicht.
+  return (ranking || []).slice(0, TIP_PLACES[type]).map((id, i) => {
     const tipped = i + 1;
     if (!id) return { tipped, id: null, actual: null, points: 0, label: 'kein Tipp' };
+    if (type === 'drivers' && complete && !ids.includes(id)) return { tipped, id, actual: null, points: 0, label: '0', outside: true };
     if (!list.length) return { tipped, id, actual: null, points: null, label: 'offen' };
-    const actual = list.find((x) => x.id === id)?.pos ?? null;
+    const row = table.find((x) => x.id === id);
+    const actual = row?.pos ?? null;
     if (actual === null) return { tipped, id, actual, points: 0, label: '0' };
+    const base = { tipped, id, actual, official: row.official ?? actual };
     const diff = Math.abs(actual - tipped);
-    if (diff === 0) return { tipped, id, actual, points: exact, label: `Exakt: +${num(exact)}`, kind: 'exact' };
-    if (diff === 1) return { tipped, id, actual, points: near, label: `±1 Platz: +${num(near)}`, kind: 'near' };
-    return { tipped, id, actual, points: 0, label: '0' };
+    if (diff === 0) return { ...base, points: exact, label: `Exakt: +${num(exact)}`, kind: 'exact' };
+    if (diff === 1) return { ...base, points: near, label: `±1 Platz: +${num(near)}`, kind: 'near' };
+    return { ...base, points: 0, label: '0' };
   });
 }
 
@@ -445,9 +517,12 @@ function seasonScore(userId) {
   const pred = seasonPred(userId);
   const drivers = evalRanking(pred?.driver_ranking, 'drivers');
   const constructors = evalRanking(pred?.constructor_ranking, 'constructors');
-  const bold = (pred?.bold_predictions || []).map((b, index) => ({ ...b, index }));
-  const computed = sum([...drivers, ...constructors, ...bold].map((r) => Number(r.points) || 0));
-  return { pred, drivers, constructors, bold, ...applyOverrides(userId, null, computed) };
+  // index = Position im gespeicherten Feld, die braucht rate_bold_prediction
+  const extras = (pred?.bold_predictions || []).map((b, index) => ({ ...b, index }));
+  const seat = extras.find(isSeat) || null;
+  const bold = extras.filter((b) => !isSeat(b));
+  const computed = sum([...drivers, ...constructors, ...bold, ...(seat ? [seat] : [])].map((r) => Number(r.points) || 0));
+  return { pred, drivers, constructors, bold, seat, ...applyOverrides(userId, null, computed) };
 }
 
 function seasonFinal() {
@@ -930,44 +1005,83 @@ async function saveRace(ready) {
 }
 
 // ---------- 8d. Saison-Tipps ----------
+// Bringt eine Rangliste auf die feste Länge. Nicht mehr wählbare Fahrer und Doppelte werden zu leeren
+// Plätzen, alle anderen behalten ihren getippten Platz.
+function fitRanking(list, size, allowed, removed) {
+  const seen = new Set();
+  return Array.from({ length: size }, (_, i) => {
+    const id = list?.[i];
+    if (!id || seen.has(id)) return null;
+    if (allowed && !allowed.has(id)) { removed.add(id); return null; }
+    seen.add(id);
+    return id;
+  });
+}
+
 function getSeasonDraft() {
   if (S.seasonDraft?.season !== S.settings.active_season) {
     const pred = seasonPred(S.user.id);
-    const fill = (list, key, max) => {
-      const saved = list || [];
-      const n = saved.length || Math.min(Number(remember.get(key, 3)) || 3, max || 3);
-      return Array.from({ length: n }, (_, i) => saved[i] ?? null);
-    };
+    const seat = seatOf(pred);
     S.seasonDraft = {
       season: S.settings.active_season,
-      driver_ranking: fill(pred?.driver_ranking, 'nDrivers', entrants('drivers').length),
-      constructor_ranking: fill(pred?.constructor_ranking, 'nTeams', entrants('constructors').length),
-      bold: [0, 1, 2].map((i) => pred?.bold_predictions?.[i]?.text || ''),
+      driver_ranking: pred?.driver_ranking || [],
+      constructor_ranking: pred?.constructor_ranking || [],
+      seat: { driver: seat?.driver || null, note: seat?.note || '' },
+      bold: [0, 1, 2].map((i) => boldOf(pred)[i]?.text || ''),
+      removed: new Set(),
       visibility_mode: pred?.visibility_mode || 'at_race', reveal_at: pred?.reveal_at || null, ready_to_reveal: !!pred?.ready_to_reveal,
     };
   }
-  return S.seasonDraft;
+  // Bei jedem Zugriff abgleichen: Das Start-Line-up kann sich ändern, während das Formular offen ist.
+  const d = S.seasonDraft;
+  const l = lineup();
+  const allowed = l.complete ? new Set(l.ids) : null;
+  d.driver_ranking = fitRanking(d.driver_ranking, TIP_PLACES.drivers, allowed, d.removed);
+  d.constructor_ranking = fitRanking(d.constructor_ranking, TIP_PLACES.constructors, null, d.removed);
+  if (allowed && d.seat.driver && d.seat.driver !== SEAT_NOBODY && !allowed.has(d.seat.driver)) {
+    d.removed.add(d.seat.driver);
+    d.seat.driver = null;
+  }
+  return d;
 }
 
 function rankingFields(d, type, locked) {
   const isD = type === 'drivers';
   const key = isD ? 'driver_ranking' : 'constructor_ranking';
   const list = d[key];
-  const max = Math.max(entrants(type).length, list.length);
-  const sizes = [...new Set([3, 5, 10, list.length, max])].filter((n) => n > 0 && n <= max).sort((a, b) => a - b);
+  const choices = isD ? lineupDrivers() : entrants(type);
   const where = (id) => { const i = list.indexOf(id); return i >= 0 ? ` (P${i + 1})` : ''; };
   return `<fieldset class="space-y-3">
-    <legend class="font-bold text-lg">${isD ? 'Fahrer-WM' : 'Konstrukteurs-WM'}</legend>
-    <div class="flex flex-wrap items-end gap-3">
-      <div class="w-44"><label class="label" for="size-${type}">Plätze tippen</label>
-        <select class="field" id="size-${type}" data-size="${key}" ${dis(locked)}>${sizes.map((n) => `<option value="${n}" ${n === list.length ? 'selected' : ''}>${n === max ? `Alle (${n})` : `Top ${n}`}</option>`).join('')}</select></div>
-      <button class="btn" id="prefill-${type}" data-act="prefill" data-id="${type}" ${dis(locked || !entrants(type).length)}>Leere Plätze auffüllen</button>
-    </div>
+    <legend class="font-bold text-lg">${isD ? 'Fahrer-WM' : 'Konstrukteurs-WM: Top 3'}</legend>
+    <p class="hint">${isD ? `Platz 1 bis ${LINEUP_SIZE}. Zur Auswahl stehen nur die Fahrer aus dem Start-Line-up.` : 'Alle Teams stehen zur Auswahl. Gewertet wird gegen die ganze WM-Tabelle: Landet dein P3 auf P4, gibt es trotzdem 1 Punkt.'}</p>
+    <button class="btn" id="prefill-${type}" data-act="prefill" data-id="${type}" ${dis(locked || !choices.length)}>Leere Plätze auffüllen</button>
     <ol class="space-y-2">${list.map((id, i) => `<li class="flex items-center gap-3">
       <label class="w-9 text-right font-black tabular-nums" for="rank-${type}-${i}">P${i + 1}</label>
       <span class="w-1 self-stretch rounded-sm" style="background:${id ? colorOf(id) : 'var(--color-line)'}"></span>
-      <select class="field" id="rank-${type}-${i}" data-rank="${key}" data-i="${i}" ${dis(locked)}>${isD ? driverOptions(id, where) : teamOptions(id, where)}</select></li>`).join('')}</ol>
+      <select class="field" id="rank-${type}-${i}" data-rank="${key}" data-i="${i}" ${dis(locked)}>${isD ? driverOptions(id, where, choices) : teamOptions(id, where)}</select></li>`).join('')}</ol>
   </fieldset>`;
+}
+
+function seatFields(d, locked) {
+  const { driver: value, note } = d.seat;
+  const [empty, ...rest] = driverOptions(value === SEAT_NOBODY ? null : value, undefined, lineupDrivers()).split(/(?=<option)/);
+  return `<fieldset class="space-y-3"><legend class="font-bold text-lg">${SEAT_TITLE}</legend>
+    <p class="hint">Welcher Startfahrer verliert während der Saison sein Cockpit? Ihr wertet das von Hand mit 0, 1 oder 2 Punkten.</p>
+    <div><label class="label" for="seat-driver">Dein Tipp</label>
+      <select class="field" id="seat-driver" data-seat="driver" ${dis(locked)}>${empty}<option value="${SEAT_NOBODY}" ${value === SEAT_NOBODY ? 'selected' : ''}>Niemand</option>${rest.join('')}</select></div>
+    <div><label class="label" for="seat-note">Notiz (freiwillig)</label><textarea class="field" rows="2" maxlength="300" id="seat-note" data-seat="note" ${dis(locked)}>${esc(note)}</textarea></div>
+  </fieldset>`;
+}
+
+// Status und Knopf zum Start-Line-up, für «Saison» und «Mehr»
+function lineupPanel() {
+  const st = lineupStatus();
+  return `<section class="panel p-5 flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
+    <div class="min-w-0 flex-1 basis-64"><h2 class="title">Start-Line-up ${S.settings.active_season}</h2>
+      <p class="text-sm ${st.ok ? 'text-ok' : 'text-note'} font-semibold">${esc(st.text)}</p>
+      <p class="hint mt-1">Gilt für euch beide: Nur diese ${LINEUP_SIZE} Fahrer sind im Saison-Tipp wählbar und werden in der Fahrer-WM gewertet.</p></div>
+    <button class="btn" id="edit-lineup" data-act="lineup" ${dis(!entrants('drivers').length)}>Start-Line-up (${LINEUP_SIZE} Fahrer) bearbeiten</button>
+  </section>`;
 }
 
 function viewSeason() {
@@ -979,9 +1093,13 @@ function viewSeason() {
   const revealed = !isTestSeason() && !!(mine?.ready_to_reveal && other?.ready_to_reveal);
   const from = S.standings.drivers?.entrants_from;
   const start = seasonStart('quali');
-  const list = (title, ids) => (ids?.length ? `<h3 class="font-bold mt-4 mb-1">${title}</h3><ol>${ids.map((id, i) => `<li class="flex gap-3 py-1.5 border-t border-line"><span class="w-8 font-black tabular-nums">P${i + 1}</span><span class="min-w-0">${id ? bar(id) + esc(nameOf(id)) : '–'}</span></li>`).join('')}</ol>` : '');
+  const l = lineup();
+  const list = (title, ids, type) => (ids?.length ? `<h3 class="font-bold mt-4 mb-1">${title}</h3><ol>${ids.slice(0, TIP_PLACES[type]).map((id, i) => `<li class="flex gap-3 py-1.5 border-t border-line"><span class="w-8 font-black tabular-nums">P${i + 1}</span><span class="min-w-0">${id ? bar(id) + esc(nameOf(id)) : '–'}${id && type === 'drivers' && l.complete && !l.ids.includes(id) ? ' <span class="hint">(nicht im Start-Line-up)</span>' : ''}</span></li>`).join('')}</ol>` : '');
+  const otherSeat = seatOf(other);
+  const otherBold = boldOf(other);
   return `
   <h1 class="text-3xl font-black">Saison-Tipps ${S.settings.active_season}</h1>
+  ${lineupPanel()}
   <div class="grid gap-5 lg:grid-cols-[3fr_2fr] items-start">
     <section class="panel p-5 space-y-6">
       <div><h2 class="title">Dein Tipp</h2>
@@ -990,9 +1108,11 @@ function viewSeason() {
         ${!isTestSeason() ? `<p class="hint">${locked ? 'Die Saison-Tipps sind geschlossen. Sichtbarkeit und «Bereit» kannst du noch ändern.' : start ? `Tippen bis zum ersten Qualifying: ${fmtDateTime(start)}.` : 'Die Tipps schliessen mit dem ersten Qualifying der Saison.'}</p>` : ''}
         ${from && from !== S.settings.active_season ? `<p class="text-note font-semibold mt-2">Jolpica kennt die Fahrer und Teams für ${S.settings.active_season} noch nicht. Du siehst die Liste von ${from}. Synchronisiere vor dem Saisonstart nochmals, damit Neulinge dabei sind.</p>` : ''}
         ${!entrants('drivers').length ? '<p class="text-note font-semibold mt-2">Die Fahrerliste fehlt noch. Synchronisiere zuerst auf der Übersicht mit Jolpica.</p>' : ''}
+        ${d.removed.size ? `<p class="text-note font-semibold mt-2">Nicht im Start-Line-up und deshalb aus deinem Tipp entfernt: ${[...d.removed].map((id) => esc(nameOf(id))).join(', ')}.${locked ? '' : ' Fülle die leeren Plätze neu und speichere.'}</p>` : ''}
       </div>
       ${rankingFields(d, 'drivers', locked)}
       ${rankingFields(d, 'constructors', locked)}
+      ${seatFields(d, locked)}
       <fieldset class="space-y-3"><legend class="font-bold text-lg">Bold Predictions</legend>
         ${d.bold.map((t, i) => `<div><label class="label" for="bold-${i}">Bold Prediction ${i + 1}</label><textarea class="field" rows="2" maxlength="500" id="bold-${i}" data-bold="${i}" ${dis(locked)}>${esc(t)}</textarea></div>`).join('')}
       </fieldset>
@@ -1000,30 +1120,43 @@ function viewSeason() {
       ${formButtons('season', d, revealed)}
     </section>
     ${other ? `<section class="panel p-5"><h2 class="title">Tipp von ${esc(p.display_name)}</h2>
-      ${list('Fahrer-WM', other.driver_ranking)}${list('Konstrukteurs-WM', other.constructor_ranking)}
-      ${other.bold_predictions?.length ? `<h3 class="font-bold mt-4 mb-1">Bold Predictions</h3><ul>${other.bold_predictions.map((b) => `<li class="py-1.5 border-t border-line break-words">${esc(b.text || '–')}</li>`).join('')}</ul>` : ''}
+      ${list('Fahrer-WM', other.driver_ranking, 'drivers')}${list('Konstrukteurs-WM', other.constructor_ranking, 'constructors')}
+      ${otherSeat ? `<h3 class="font-bold mt-4 mb-1">${SEAT_TITLE}</h3><p class="py-1.5 border-t border-line">${seatHtml(otherSeat)}</p>${otherSeat.note ? `<p class="hint break-words">${esc(otherSeat.note)}</p>` : ''}` : ''}
+      ${otherBold.length ? `<h3 class="font-bold mt-4 mb-1">Bold Predictions</h3><ul>${otherBold.map((b) => `<li class="py-1.5 border-t border-line break-words">${esc(b.text || '–')}</li>`).join('')}</ul>` : ''}
     </section>` : hiddenCard(p)}
   </div>`;
 }
 
 async function saveSeason(ready) {
   const d = getSeasonDraft();
+  const locked = seasonLocked();
   if (d.visibility_mode === 'custom_time' && !d.reveal_at) throw new Error('Bitte wähle Datum und Uhrzeit fürs Aufdecken.');
   const clean = (list) => (list.some(Boolean) ? list : []);
-  const empty = !d.driver_ranking.some(Boolean) && !d.constructor_ranking.some(Boolean) && !d.bold.some((t) => t.trim());
+  const note = d.seat.note.trim();
+  // Nach der Sperre zählt der gespeicherte Tipp, nicht das Formular
+  const empty = locked ? !seasonPred(S.user.id)
+    : !d.driver_ranking.some(Boolean) && !d.constructor_ranking.some(Boolean) && !d.seat.driver && !d.bold.some((t) => t.trim());
   if (ready && empty) throw new Error('Gib zuerst mindestens einen Tipp ab.');
+  if (!locked && note && !d.seat.driver) throw new Error(`Wähle bei «${SEAT_TITLE}» einen Fahrer oder «Niemand», oder lösche die Notiz.`);
   const row = {
     user_id: S.user.id, season: d.season, visibility_mode: d.visibility_mode,
     reveal_at: d.visibility_mode === 'custom_time' ? d.reveal_at : null, ready_to_reveal: ready,
   };
-  if (!seasonLocked()) {
+  if (!locked) {
     const current = await q(sb.from('seasonal_predictions').select('bold_predictions').eq('season', d.season).eq('user_id', S.user.id).maybeSingle());
     row.driver_ranking = clean(d.driver_ranking);
     row.constructor_ranking = clean(d.constructor_ranking);
     // Punkte behalten, solange der Text gleich bleibt
     row.bold_predictions = d.bold.map((t) => t.trim()).filter(Boolean).map((text) => ({
-      text, points: current?.bold_predictions?.find((b) => b.text === text)?.points ?? null,
+      text, points: boldOf(current).find((b) => b.text === text)?.points ?? null,
     }));
+    if (d.seat.driver) {
+      const before = seatOf(current);
+      row.bold_predictions.push({
+        type: SEAT_TYPE, driver: d.seat.driver, note, text: `${SEAT_TITLE} ${seatName(d.seat.driver)}`,
+        points: before?.driver === d.seat.driver ? before.points ?? null : null,
+      });
+    }
   }
   await q(sb.from('seasonal_predictions').upsert(row, { onConflict: 'user_id,season' }));
   S.dirty = false;
@@ -1124,29 +1257,55 @@ function viewRaceSheet() {
   </section>`;
 }
 
+// Erklärt im Jahres-Scoresheet, wie die Fahrer-WM bereinigt wurde
+function lineupNote() {
+  if (!listOf('drivers').length) return '';
+  const { removed, complete } = cleanDriverTable(listOf('drivers'));
+  const confirmed = lineup().source === 'saved';
+  return `<section class="panel p-5 space-y-1">
+    <h2 class="font-bold">${complete ? 'Fahrer-WM nach bereinigtem Start-Line-up gewertet' : 'Fahrer-WM noch nicht bereinigt'}</h2>
+    ${!complete ? `<p class="hint">Es sind weniger als ${LINEUP_SIZE} Fahrer bekannt. Bis dahin gilt die offizielle WM-Tabelle.</p>` : `
+    <p class="hint">Es zählen nur die ${LINEUP_SIZE} Startfahrer. Alle anderen fallen aus der Tabelle, die übrigen rücken lückenlos auf.</p>
+    <p class="text-sm">${removed.length ? `<b>Herausgefiltert:</b> ${removed.map((x) => `${esc(nameOf(x.id))} (offiziell P${x.pos})`).join(', ')}` : 'Herausgefiltert: niemand. Die bereinigte Tabelle entspricht der offiziellen.'}</p>
+    ${confirmed ? '' : '<p class="text-sm text-note font-semibold">Das Start-Line-up ist erst ein Vorschlag. Bestätige es unter «Saison» oder «Mehr».</p>'}`}
+  </section>`;
+}
+
 function viewSeasonSheet() {
   const final = seasonFinal();
   const round = S.standings.drivers?.round;
-  const badge = (r) => `<span class="badge ${r.kind === 'exact' ? 'bg-exact/20 text-exact' : r.kind === 'near' ? 'bg-ok/20 text-ok' : r.points === 0 && r.id ? 'bg-bad/20 text-bad' : 'bg-raised text-muted'}">${r.label}</span>`;
+  // Auf dem Handy nur die Punktzahl zeigen, sonst wird die Tabelle zu breit
+  const badge = (r) => `<span class="badge ${r.kind === 'exact' ? 'bg-exact/20 text-exact' : r.kind === 'near' ? 'bg-ok/20 text-ok' : r.points === 0 && r.id ? 'bg-bad/20 text-bad' : 'bg-raised text-muted'}">${r.label.replace(/^.+: /, '<span class="max-sm:sr-only">$&</span>')}</span>`;
+  const place = (r) => {
+    if (r.outside) return '<span class="hint">nicht im Start-Line-up</span>';
+    if (!r.actual) return '–';
+    return r.official === r.actual ? `P${r.actual}` : `Bereinigt P${r.actual} <span class="hint inline-block">offiziell P${r.official}</span>`;
+  };
   const table = (title, rows, type) => (rows.length ? `<h3 class="font-bold mt-5 mb-1">${title}</h3>
-    <table class="w-full"><thead><tr><th class="th pl-0">Getippt</th><th class="th">${type === 'drivers' ? 'Fahrer' : 'Team'}</th><th class="th">WM</th><th class="th pr-0 text-right">Punkte</th></tr></thead><tbody>
-    ${rows.map((r) => `<tr><td class="td pl-0 font-black tabular-nums">P${r.tipped}</td><td class="td font-semibold">${r.id ? bar(r.id) + esc(shortOf(r.id)) : '–'}</td><td class="td tabular-nums">${r.actual ? 'P' + r.actual : '–'}</td><td class="td pr-0 text-right">${badge(r)}</td></tr>`).join('')}</tbody></table>` : '');
+    <table class="w-full"><thead><tr><th class="th pl-0">Getippt</th><th class="th max-sm:px-1.5">${type === 'drivers' ? 'Fahrer' : 'Team'}</th><th class="th max-sm:px-1.5">WM</th><th class="th pr-0 text-right">Punkte</th></tr></thead><tbody>
+    ${rows.map((r) => `<tr><td class="td pl-0 font-black tabular-nums">P${r.tipped}</td><td class="td max-sm:px-1.5 font-semibold whitespace-nowrap">${r.id ? bar(r.id) + esc(shortOf(r.id)) : '–'}</td><td class="td max-sm:px-1.5 tabular-nums">${place(r)}</td><td class="td pr-0 text-right">${badge(r)}</td></tr>`).join('')}</tbody></table>` : '');
+  // Handwertung mit 0/1/2 Punkten, für «Who loses seat?» und Bold Predictions
+  const rating = (s, p, b, html, reason) => {
+    const v = b.points === null || b.points === undefined ? null : Number(b.points);
+    return `<li class="py-3 border-t border-line"><div class="flex justify-between gap-3"><div class="min-w-0">${html}</div>${pointBadge(v, 'manual')}</div>
+      <div class="flex flex-wrap items-center gap-x-3">${rateButtons(`data-act="rate-bold" data-pred="${s.pred.id}" data-i="${b.index}"`, v, [[0, '0 Punkte'], [1, '1 Punkt'], [2, '2 Punkte']])}
+      <button class="hint underline hover:text-white min-h-9 mt-1.5" data-act="override" data-user="${p.id}" data-round="" data-reason="${esc(reason)}: " ${dis()}>Mit Notiz werten</button></div></li>`;
+  };
   return `
   <p>${!listOf('drivers').length ? '<span class="badge bg-raised text-muted">Noch kein WM-Stand</span>'
     : final ? '<span class="badge bg-ok/20 text-ok">Endstand</span>'
     : `<span class="badge bg-note/20 text-note">Live-Zwischenstand nach Runde ${round}</span> <span class="hint">Die Punkte ändern sich noch mit jedem Rennen.</span>`}</p>
+  ${lineupNote()}
   <div class="grid gap-5 lg:grid-cols-2 items-start">${S.profiles.map((p) => {
     const s = seasonScore(p.id);
     if (!s.pred && p.id !== S.user.id && !s.changed) return hiddenCard(p);
     return `<section class="panel p-5"><h2 class="title mb-1">${esc(p.display_name)}</h2>
       ${s.pred || s.changed ? totalLine(s) : '<p class="text-muted">Du hast noch keine Saison-Tipps abgegeben.</p>'}
       ${table('Fahrer-WM', s.drivers, 'drivers')}${table('Konstrukteurs-WM', s.constructors, 'constructors')}
-      ${s.bold.length ? `<h3 class="font-bold mt-5 mb-1">Bold Predictions</h3><ul>${s.bold.map((b) => {
-        const v = b.points === null || b.points === undefined ? null : Number(b.points);
-        return `<li class="py-3 border-t border-line"><div class="flex justify-between gap-3"><p class="font-semibold break-words min-w-0">${esc(b.text)}</p>${pointBadge(v, 'manual')}</div>
-          <div class="flex flex-wrap items-center gap-x-3">${rateButtons(`data-act="rate-bold" data-pred="${s.pred.id}" data-i="${b.index}"`, v, [[0, '0 Punkte'], [1, '1 Punkt'], [2, '2 Punkte']])}
-          <button class="hint underline hover:text-white min-h-9 mt-1.5" data-act="override" data-user="${p.id}" data-round="" data-reason="Bold Prediction ${b.index + 1}: " ${dis()}>Mit Notiz werten</button></div></li>`;
-      }).join('')}</ul>` : ''}
+      ${s.pred ? `<h3 class="font-bold mt-5 mb-1">${SEAT_TITLE}</h3>${s.seat
+        ? `<ul>${rating(s, p, s.seat, `<p class="font-semibold">${seatHtml(s.seat)}</p>${s.seat.note ? `<p class="hint break-words">${esc(s.seat.note)}</p>` : ''}`, SEAT_TITLE)}</ul>`
+        : '<p class="text-muted py-2 border-t border-line">Kein Tipp abgegeben.</p>'}` : ''}
+      ${s.bold.length ? `<h3 class="font-bold mt-5 mb-1">Bold Predictions</h3><ul>${s.bold.map((b, i) => rating(s, p, b, `<p class="font-semibold break-words">${esc(b.text)}</p>`, `Bold Prediction ${i + 1}`)).join('')}</ul>` : ''}
       <div class="mt-5 border-t border-line pt-2">${overrideNotes(s, p.id, null)}</div></section>`;
   }).join('')}</div>`;
 }
@@ -1182,7 +1341,7 @@ async function saveOverride(form) {
   const fail = (t) => { document.getElementById('ov-error').textContent = t; };
   if (f.get('points') === '' || Number.isNaN(row.points_value)) return fail('Bitte gib eine Zahl ein.');
   if (row.mode === 'delta' && row.points_value === 0) return fail('Eine Korrektur um 0 Punkte ändert nichts.');
-  if (row.reason.replace(/^Bold Prediction \d+:/, '').trim() === '') return fail('Bitte gib eine Begründung an.');
+  if (row.reason.replace(/^(Bold Prediction \d+|Who loses seat\?):/, '').trim() === '') return fail('Bitte gib eine Begründung an.');
   const ok = await run(async () => {
     if (row.mode === 'override_total') {
       // Pro Spieler und Rennen gibt es höchstens ein Total: vorhandenes ersetzen
@@ -1197,7 +1356,52 @@ async function saveOverride(form) {
   if (ok) $modal.close();
 }
 
-// ---------- 8g. Statistiken ----------
+// ---------- 8g. Fenster «Start-Line-up bearbeiten» ----------
+function openLineup() {
+  const current = new Set(lineup().ids);
+  const suggested = suggestedLineup();
+  // Alle bekannten Fahrer der Saison, dazu gespeicherte, die Jolpica (noch) nicht führt
+  const ids = [...new Set([...entrants('drivers').map((d) => d.id), ...current, ...suggested.ids])];
+  $modal.innerHTML = `<form data-form="lineup" data-season="${S.settings.active_season}" class="space-y-4">
+    <div><h2 class="title">Start-Line-up ${S.settings.active_season}</h2>
+      <p class="hint mt-1">Wähle genau die ${LINEUP_SIZE} offiziellen Fahrer vom Saisonstart. War in Runde 1 jemand krank, nimm den Stammfahrer statt des Ersatzes.</p></div>
+    <button type="button" class="btn" data-act="lineup-suggest" data-ids="${esc(suggested.ids.join(','))}">${suggested.source === 'round1' ? 'Fahrer aus Runde 1 übernehmen' : `Erste ${LINEUP_SIZE} der Liste übernehmen`}</button>
+    <ul class="border-t border-line">${ids.map((id) => { const x = driverInfo(id); return `<li class="border-b border-line"><label class="flex items-center gap-3 min-h-11 py-1.5 cursor-pointer">
+      <input type="checkbox" name="lineup" value="${esc(id)}" class="size-5 shrink-0 accent-f1" ${current.has(id) ? 'checked' : ''}>
+      <span class="min-w-0">${bar(id)}<span class="font-semibold">${esc(x.name)}</span>${x.team ? ` <span class="hint">${esc(nameOf(x.team))}</span>` : ''}</span></label></li>`; }).join('')}</ul>
+    <div class="sticky -bottom-5 -mx-5 -mb-5 px-5 py-4 bg-panel border-t border-line space-y-3">
+      <p id="lineup-count" role="status" class="font-bold"></p>
+      <div class="flex flex-wrap gap-3 justify-end"><button type="button" class="btn" data-act="close-modal">Abbrechen</button><button class="btn btn-main" id="lineup-save">Line-up bestätigen</button></div>
+    </div>
+  </form>`;
+  updateLineupCount();
+  $modal.showModal();
+  $modal.scrollTop = 0;
+}
+
+function updateLineupCount() {
+  const n = $modal.querySelectorAll('input[name="lineup"]:checked').length;
+  const diff = n - LINEUP_SIZE;
+  const el = document.getElementById('lineup-count');
+  el.textContent = `${n} von ${LINEUP_SIZE} ausgewählt${diff > 0 ? `, ${diff} zu viel` : diff < 0 ? `, ${-diff} ${diff === -1 ? 'fehlt' : 'fehlen'}` : ''}`;
+  el.className = `font-bold ${diff ? 'text-note' : 'text-ok'}`;
+  document.getElementById('lineup-save').disabled = diff !== 0;
+}
+
+async function saveLineup(form) {
+  const ids = new FormData(form).getAll('lineup');
+  if (ids.length !== LINEUP_SIZE) return;
+  const ok = await run(async () => {
+    // Aktuellen Stand holen, damit Punkteregeln und andere Saisons erhalten bleiben
+    const { scoring_rules: rules } = await q(sb.from('app_settings').select('scoring_rules').eq('id', 1).maybeSingle());
+    const start_lineups = { ...(rules?.start_lineups || {}), [form.dataset.season]: ids };
+    await q(sb.from('app_settings').update({ scoring_rules: { ...rules, start_lineups } }).eq('id', 1));
+    await loadAll();
+  }, 'Start-Line-up bestätigt.');
+  if (ok) $modal.close();
+}
+
+// ---------- 8h. Statistiken ----------
 // Alle Zahlen stammen aus raceScore(), seasonScore() und totals(). Supabase liefert versteckte Tipps
 // der anderen Person gar nicht erst aus (RLS), sie können hier also weder erscheinen noch mitzählen.
 
@@ -1242,7 +1446,7 @@ function statsTimeline() {
     let points = 0;
     const race = races.map((r) => (points += raceScore(r, p.id).points));
     const all = races.map((r, i) => {
-      // Letzter Punkt = aktueller Spielstand, inklusive Bold Predictions und Korrekturen
+      // Letzter Punkt = aktueller Spielstand, inklusive Handwertungen und Korrekturen
       if (i === races.length - 1) return totals(p.id).all;
       const ranking = [...evalRanking(pred?.driver_ranking, 'drivers', tables[i].drivers), ...evalRanking(pred?.constructor_ranking, 'constructors', tables[i].constructors)];
       return race[i] + sum(ranking.map((x) => x.points || 0));
@@ -1278,7 +1482,7 @@ function viewStatsTimeline() {
     <ul class="flex flex-wrap gap-x-6 gap-y-1">${series.map((s) => `<li class="flex items-center font-semibold">${statDot(s.p)}${esc(s.p.display_name)}<span class="font-black tabular-nums ml-2">${num(s[mode].at(-1))}</span></li>`).join('')}</ul>
     ${typeof window.Chart === 'undefined' ? '<p class="text-note font-semibold">Das Diagramm konnte nicht geladen werden. Prüfe, ob ein Werbeblocker cdn.jsdelivr.net sperrt. Die Werte findest du in der Tabelle.</p>'
       : '<div class="relative" style="height:18rem"><canvas id="stats-chart" role="img" aria-label="Liniendiagramm der kumulierten Punkte pro Rennen. Alle Werte stehen in der Tabelle darunter."></canvas></div>'}
-    ${mode === 'all' ? `<p class="hint">Der WM-Stand nach früheren Runden ist aus den Rennergebnissen nachgerechnet. Bold Predictions und Korrekturen der Jahres-Predictions zählen erst beim letzten Punkt.${hiddenSeason ? ` 🔒 Die Jahres-Predictions von ${esc(p.display_name)} fehlen oder sind noch versteckt und zählen nicht mit.` : ''}</p>` : ''}
+    ${mode === 'all' ? `<p class="hint">Der WM-Stand nach früheren Runden ist aus den Rennergebnissen nachgerechnet. «${SEAT_TITLE}», Bold Predictions und Korrekturen der Jahres-Predictions zählen erst beim letzten Punkt.${hiddenSeason ? ` 🔒 Die Jahres-Predictions von ${esc(p.display_name)} fehlen oder sind noch versteckt und zählen nicht mit.` : ''}</p>` : ''}
     <details><summary class="cursor-pointer font-semibold min-h-11 flex items-center underline">Werte als Tabelle</summary>
       <table class="w-full table-fixed"><thead><tr><th class="th w-1/2 pl-0">Nach Rennen</th>${series.map((s) => `<th class="th text-right truncate">${esc(s.p.display_name)}</th>`).join('')}</tr></thead><tbody>
       ${races.map((r, i) => `<tr><td class="td pl-0"><span class="text-muted tabular-nums">${r.round}.</span> ${esc(r.race_name)}</td>${series.map((s) => `<td class="td text-right font-bold tabular-nums">${num(s[mode][i])}</td>`).join('')}</tr>`).join('')}</tbody></table></details>`}
@@ -1375,18 +1579,22 @@ function viewStatsSeason() {
     const hits = [...s.drivers, ...s.constructors].filter((r) => r.kind === kind);
     return `<span class="font-black tabular-nums">${hits.length}</span> <span class="badge ${kind === 'exact' ? 'bg-exact/20 text-exact' : 'bg-ok/20 text-ok'}">+${num(sum(hits.map((r) => r.points)))}</span>`;
   };
+  const isRated = (b) => b.points !== null && b.points !== undefined;
+  const seat = (s) => (!s.seat ? '<span class="hint">kein Tipp</span>'
+    : `<span class="font-black tabular-nums">${isRated(s.seat) ? pts(Number(s.seat.points)) : 'offen'}</span><span class="hint block break-words">${esc(seatName(s.seat.driver))}</span>`);
   const bold = (s) => {
-    const rated = s.bold.filter((b) => b.points !== null && b.points !== undefined);
+    const rated = s.bold.filter(isRated);
     const points = sum(rated.map((b) => Number(b.points)));
     return `<span class="font-black tabular-nums">${pts(points)}</span><span class="hint block">${s.bold.length ? `${rated.length} von ${s.bold.length} gewertet` : 'keine abgegeben'}</span>`;
   };
   const row = (label, fn) => `<tr><th scope="row" class="td pl-0 text-left font-normal text-muted">${label}</th>${scores.map(({ s }) => cell(s, fn)).join('')}</tr>`;
   const list = listOf('drivers').length;
   return `<section class="panel p-5 space-y-3">
-    <div><h2 class="title">Jahres-Predictions</h2><p class="hint">${!list ? 'Noch kein WM-Stand' : seasonFinal() ? 'Endstand' : `Zwischenstand nach Runde ${S.standings.drivers.round}`}</p></div>
+    <div><h2 class="title">Jahres-Predictions</h2><p class="hint">${!list ? 'Noch kein WM-Stand' : `${seasonFinal() ? 'Endstand' : `Zwischenstand nach Runde ${S.standings.drivers.round}`}${lineup().complete ? ', Fahrer-WM nach bereinigtem Start-Line-up' : ''}`}</p></div>
     <table class="w-full table-fixed"><thead><tr><th class="th pl-0 w-[34%]"><span class="sr-only">Wertung</span></th>${scores.map(({ p }) => `<th class="th last:pr-0 truncate">${statDot(p)}${esc(p.display_name)}</th>`).join('')}</tr></thead><tbody>
       ${row('Exakte Treffer', count('exact'))}
       ${row('±1 Platz', count('near'))}
+      ${row(SEAT_TITLE, seat)}
       ${row('Bold Predictions', bold)}
       ${scores.some(({ s }) => s.changed) ? `<tr><th scope="row" class="td pl-0 text-left font-normal text-muted">Korrekturen</th>${scores.map(({ s }) => `<td class="td last:pr-0 font-bold tabular-nums">${s.changed ? signed(s.points - s.computed) : '–'}</td>`).join('')}</tr>` : ''}
       <tr class="font-black"><th scope="row" class="td pl-0 text-left font-black">Total</th>${scores.map(({ s }) => `<td class="td last:pr-0 tabular-nums">${isCounted(s) ? num(s.points) : '🔒'}</td>`).join('')}</tr>
@@ -1433,11 +1641,12 @@ function viewStatsOverrides() {
     ${items ? `<ul>${items}</ul>` : '<p class="text-muted">Bisher wurde nichts von Hand angepasst.</p>'}</section>`;
 }
 
-// ---------- 8h. Mehr / Einstellungen ----------
+// ---------- 8i. Mehr / Einstellungen ----------
 function viewSettings() {
   const s = S.settings;
   const years = [...new Set([2026, 2027, s.active_season, s.active_season + 1])].sort();
   return `<h1 class="text-3xl font-black">Mehr</h1>
+  ${lineupPanel()}
   <div class="grid gap-5 md:grid-cols-2 items-start">
     <form data-form="settings" class="panel p-5 space-y-4">
       <div><h2 class="title">Spieleinstellungen</h2><p class="hint">Gelten für euch beide.</p></div>
@@ -1494,9 +1703,16 @@ const ACTIONS = {
     const type = el.dataset.id;
     const key = type === 'drivers' ? 'driver_ranking' : 'constructor_ranking';
     const d = getSeasonDraft();
-    const rest = entrants(type).map((x) => x.id).filter((id) => !d[key].includes(id));
+    const choices = type === 'drivers' ? lineup().ids : entrants(type).map((x) => x.id);
+    const rest = choices.filter((id) => !d[key].includes(id));
     d[key] = d[key].map((id) => id || rest.shift() || null);
     setDirty(); render();
+  },
+  lineup: () => openLineup(),
+  'lineup-suggest'(el) {
+    const ids = el.dataset.ids.split(',');
+    $modal.querySelectorAll('input[name="lineup"]').forEach((box) => { box.checked = ids.includes(box.value); });
+    updateLineupCount();
   },
   rate(el) {
     const v = el.dataset.value;
@@ -1536,11 +1752,13 @@ document.addEventListener('input', (ev) => {
     activeDraft()[el.dataset.pick] = v === '' ? null : v;
     setDirty();
   } else if (el.dataset.bold) { getSeasonDraft().bold[Number(el.dataset.bold)] = el.value; setDirty(); }
+  else if (el.dataset.seat === 'note') { getSeasonDraft().seat.note = el.value; setDirty(); }
   else if (el.dataset.field === 'reveal_at') { activeDraft().reveal_at = localInputToIso(el.value); setDirty(); }
 });
 
 document.addEventListener('change', (ev) => {
   const el = ev.target;
+  if (el.name === 'lineup') { updateLineupCount(); return; }
   if (el.tagName !== 'SELECT') return;
   if (el.dataset.change === 'race') {
     if (!leaveForm()) { render(); return; }
@@ -1561,12 +1779,8 @@ document.addEventListener('change', (ev) => {
     const twin = value ? list.indexOf(value) : -1;
     if (twin >= 0) list[twin] = list[i];
     list[i] = value;
-  } else if (el.dataset.size) {
-    const d = getSeasonDraft();
-    const n = Number(el.value);
-    d[el.dataset.size] = Array.from({ length: n }, (_, i) => d[el.dataset.size][i] ?? null);
-    remember.set(el.dataset.size === 'driver_ranking' ? 'nDrivers' : 'nTeams', n);
-  } else if (el.dataset.field === 'visibility_mode') activeDraft().visibility_mode = value;
+  } else if (el.dataset.seat === 'driver') getSeasonDraft().seat.driver = value;
+  else if (el.dataset.field === 'visibility_mode') activeDraft().visibility_mode = value;
   else return;
   setDirty(); render();
 });
@@ -1582,6 +1796,7 @@ document.addEventListener('submit', async (ev) => {
     try { await q(sb.auth.signInWithPassword({ email: f.get('email').trim(), password: f.get('password') })); }
     catch (e) { msg.textContent = errText(e); btn.disabled = false; }
   } else if (form.dataset.form === 'override') saveOverride(form);
+  else if (form.dataset.form === 'lineup') saveLineup(form);
   else if (form.dataset.form === 'settings') {
     run(async () => {
       await q(sb.from('app_settings').update({ active_season: Number(f.get('season')), race_tips_lock: f.get('lock'), test_season: f.get('test') ? Number(f.get('test')) : null }).eq('id', 1));
