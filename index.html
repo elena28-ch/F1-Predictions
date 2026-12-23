@@ -4,17 +4,30 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f0f14">
+<meta name="color-scheme" content="dark">
 <meta name="robots" content="noindex">
+<meta name="format-detection" content="telephone=no">
 <title>F1-Tippspiel</title>
+<!-- «Zum Home-Bildschirm hinzufügen» (iOS und Android) -->
+<meta name="application-name" content="F1-Tippspiel">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="F1-Tippspiel">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<link rel="apple-touch-icon" sizes="180x180" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAALQAAAC0AQMAAAAHA5RxAAAABlBMVEX////hBgCruM5vAAAAZ0lEQVR4Xu2WQQ6AIAwEd42J/3+qR081QUWI3G3CzIXQEzTLFIdG7MuwLFG/oA/0oWXOPBy2y83vhXfxMGcevtAHPNmyls0WUlhS/X2QE3LCPM3mzzrff59rrzd68AbewBvZvJHnPCfAIglnTP3Q3AAAAABJRU5ErkJggg==">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23e10600'/%3E%3Cpath d='M8 8h6v8H8zM20 8h4v8h-4zM14 16h6v8h-6zM8 24h6v-1H8z' fill='white'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Titillium+Web:wght@400;600;700;900&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js"></script>
 <style>
   /* Grundfarben ohne Tailwind, damit beim Laden nichts weiss aufblitzt */
-  html { background: #0f0f14; color: #f4f4f6; color-scheme: dark; }
+  html { background: #0f0f14; color: #f4f4f6; color-scheme: dark; -webkit-text-size-adjust: 100%; }
+  /* Querformat: Inhalt nicht unter die Kamera-Aussparung schieben */
+  body { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
+  button, select, a, label, summary { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
   [hidden] { display: none !important; }
 </style>
 <style type="text/tailwindcss">
@@ -57,7 +70,7 @@
 <body>
 <div id="app"></div>
 <dialog id="modal" class="m-auto w-[min(32rem,calc(100vw-2rem))] max-h-[90vh] overflow-y-auto rounded-lg bg-panel text-white border border-line p-5 backdrop:bg-black/70"></dialog>
-<div id="toasts" role="status" aria-live="polite" class="fixed z-50 inset-x-4 bottom-24 md:bottom-6 flex flex-col items-center gap-2 pointer-events-none"></div>
+<div id="toasts" role="status" aria-live="polite" class="fixed z-50 inset-x-4 bottom-[calc(6rem+env(safe-area-inset-bottom))] md:bottom-6 flex flex-col items-center gap-2 pointer-events-none"></div>
 
 <script>
 // ╔══════════════════════════════════════════════════════════════════╗
@@ -83,7 +96,7 @@ const VISIBILITY = {
   custom_time: 'Eigenes Datum/Uhrzeit',
 };
 
-// kind: driver = Fahrer, any = Fahrer oder Team, text = Freitext, number = Zahl
+// kind: driver = Fahrer, any = Fahrer oder Team, text = Freitext
 // auto: true = wird mit dem offiziellen Ergebnis verglichen
 // lock: welche Sperre im SQL-Schema für diesen Tipp gilt
 const PICKS = [
@@ -93,7 +106,6 @@ const PICKS = [
   { key: 'p1', label: 'P1', kind: 'driver', auto: true, lock: 'race' },
   { key: 'p2', label: 'P2', kind: 'driver', auto: true, lock: 'race' },
   { key: 'p3', label: 'P3', kind: 'driver', auto: true, lock: 'race' },
-  { key: 'dnf_count', label: 'Anzahl DNFs', kind: 'number', auto: true, lock: 'race', dnf: true },
   { key: 'good_surprise', label: 'Good Surprise', kind: 'any', auto: false, lock: 'race' },
   { key: 'big_flop', label: 'Big Flop', kind: 'any', auto: false, lock: 'race' },
   { key: 'crazy_prediction', label: 'Crazy Prediction', kind: 'text', auto: false, lock: 'race' },
@@ -113,10 +125,23 @@ const TEAM_COLORS = {
 
 const TABS = [
   ['overview', 'Übersicht'], ['race', 'Rennen'], ['season', 'Saison'],
-  ['score', 'Punkte'], ['settings', 'Mehr'],
+  ['score', 'Punkte'], ['stats', 'Statistiken'], ['settings', 'Mehr'],
 ];
 
+// Symbole der unteren Navigationsleiste (Linien auf 24 × 24)
+const TAB_ICONS = {
+  overview: 'M4 11l8-7 8 7M6 9.5V20h12V9.5M10 20v-6h4v6',
+  race: 'M5 21V4M5 4h14l-3 4.5L19 13H5',
+  season: 'M8 4h8v6a4 4 0 0 1-8 0zM8 6H4v1a4 4 0 0 0 4 4M16 6h4v1a4 4 0 0 1-4 4M12 14v4M8 20h8',
+  score: 'M9 6h11M9 12h11M9 18h11M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2',
+  stats: 'M4 4v16h16M8 15l4-5 3 3 5-7',
+  settings: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4',
+};
+
 const RETIRED_ROUND = 1000; // Runden ab hier: aus dem Kalender gefallene Rennen
+
+// WM-Punkte seit 2025 (kein Punkt für die schnellste Runde). Nur für den Verlauf in den Statistiken.
+const WM_POINTS = { race: [25, 18, 15, 12, 10, 8, 6, 4, 2, 1], sprint: [8, 7, 6, 5, 4, 3, 2, 1] };
 
 // =====================================================================
 // 2. ZUSTAND
@@ -125,8 +150,7 @@ const RETIRED_ROUND = 1000; // Runden ab hier: aus dem Kalender gefallene Rennen
 const S = {
   user: null, loading: true, busy: false, loadError: '', loadedAt: 0,
   settings: null, profiles: [], races: [], standings: {}, racePreds: [], seasonPreds: [], overrides: [],
-  hasDnf: false,
-  tab: 'overview', standingsTab: 'drivers', scoreTab: 'race', raceId: null,
+  tab: 'overview', standingsTab: 'drivers', scoreTab: 'race', statsMode: 'race', raceId: null,
   raceDraft: null, seasonDraft: null, dirty: false, syncMsg: '',
 };
 let sb = null;
@@ -222,7 +246,6 @@ async function loadAll() {
     throw new Error('Dein Benutzer hat kein Spielerprofil. Lege die Benutzer erst nach dem Ausführen des SQL-Schemas an, oder führe das Skript nochmals aus.');
   }
   const season = settings.active_season;
-  const dnfCheck = await sb.from('race_predictions').select('dnf_count').limit(1);
   const [races, standings, seasonPreds, overrides] = await Promise.all([
     q(sb.from('races').select('*').eq('season', season).order('round')),
     q(sb.from('standings_cache').select('*').eq('season', season)),
@@ -237,7 +260,6 @@ async function loadAll() {
     settings, races, seasonPreds, overrides, racePreds,
     // Eigenes Profil immer zuerst
     profiles: [...profiles].sort((a, b) => (b.id === S.user.id) - (a.id === S.user.id)),
-    hasDnf: !dnfCheck.error,
     standings: Object.fromEntries(standings.map((s) => [s.type, { ...s.data_json, updated_at: s.updated_at }])),
     loadedAt: Date.now(), loadError: '',
   });
@@ -268,7 +290,7 @@ const me = () => S.profiles.find((p) => p.id === S.user.id);
 const partner = () => S.profiles.find((p) => p.id !== S.user.id);
 const racePred = (raceId, userId) => S.racePreds.find((p) => p.race_id === raceId && p.user_id === userId);
 const seasonPred = (userId) => S.seasonPreds.find((p) => p.user_id === userId);
-const picksFor = (race) => PICKS.filter((p) => (!p.sprint || isSprint(race)) && (!p.dnf || S.hasDnf));
+const picksFor = (race) => PICKS.filter((p) => !p.sprint || isSprint(race));
 
 function sessionTime(race, key) {
   if (key === 'fp2' || key === 'fp3') return res(race).sessions?.[key] || null;
@@ -369,8 +391,6 @@ function official(race, key) {
     // Jolpica liefert kein eigenes Sprint-Qualifying-Ergebnis: Startplatz 1 im Sprint zählt.
     case 'sprint_pole': return r.sprint?.find((x) => x.grid === 1)?.id ?? null;
     case 'sprint_p1': return at(r.sprint, 1);
-    // positionText "R" = ausgefallen. Nicht gestartete (W) und Disqualifizierte (D) zählen nicht.
-    case 'dnf_count': return r.race?.length ? r.race.filter((x) => x.txt === 'R').length : null;
     default: return null;
   }
 }
@@ -405,10 +425,9 @@ function raceScore(race, userId) {
 }
 
 // Vergleicht immer mit der Position in der GESAMTEN WM-Tabelle.
-function evalRanking(ranking, type) {
+function evalRanking(ranking, type, list = listOf(type)) {
   const exact = Number(S.settings.scoring_rules?.seasonal_exact_position ?? 2);
   const near = Number(S.settings.scoring_rules?.seasonal_off_by_one ?? 1);
-  const list = listOf(type);
   return (ranking || []).map((id, i) => {
     const tipped = i + 1;
     if (!id) return { tipped, id: null, actual: null, points: 0, label: 'kein Tipp' };
@@ -650,6 +669,7 @@ function render() {
     const el = document.getElementById(focus.id);
     if (el) { el.focus({ preventScroll: true }); try { if (focus.s != null) el.setSelectionRange(focus.s, focus.e); } catch { /* nicht jedes Feld kann das */ } }
   }
+  drawStatsChart();
   tick();
 }
 
@@ -691,22 +711,24 @@ function viewShell() {
       <div class="flex gap-3"><button class="btn btn-main" data-act="restart">Nochmals versuchen</button><button class="btn" data-act="logout">Abmelden</button></div>
     </div></main>`;
   }
-  const views = { overview: viewOverview, race: viewRace, season: viewSeason, score: viewScore, settings: viewSettings };
-  const nav = (cls) => TABS.map(([id, label]) => `<button data-act="tab" data-id="${id}" ${S.tab === id ? 'aria-current="page"' : ''} class="${cls} ${S.tab === id ? 'text-white border-f1' : 'text-muted border-transparent hover:text-white'}">${label}</button>`).join('');
+  const views = { overview: viewOverview, race: viewRace, season: viewSeason, score: viewScore, stats: viewStats, settings: viewSettings };
+  const nav = (cls, icons = false) => TABS.map(([id, label]) => `<button data-act="tab" data-id="${id}" ${S.tab === id ? 'aria-current="page"' : ''} class="${cls} ${S.tab === id ? 'text-white border-f1' : 'text-muted border-transparent hover:text-white'}">${icons ? tabIcon(id) : ''}${label}</button>`).join('');
   return `
   <header class="border-b border-line bg-asphalt sticky top-0 z-20">
     <div class="max-w-5xl mx-auto px-4 flex items-center gap-4 min-h-14">
       <p class="font-black text-xl whitespace-nowrap">F1-Tippspiel <span class="text-f1">${S.settings.active_season}</span></p>
-      <nav class="hidden md:flex gap-1 self-stretch" aria-label="Hauptnavigation">${nav('px-3 font-bold border-b-3 min-h-14')}</nav>
-      <button class="btn ml-auto" id="refresh" data-act="refresh" ${dis()}>Aktualisieren</button>
+      <nav class="hidden md:flex lg:gap-1 self-stretch" aria-label="Hauptnavigation">${nav('px-2 lg:px-3 font-bold border-b-3 min-h-14')}</nav>
+      <button class="btn ml-auto" id="refresh" data-act="refresh" aria-label="Aktualisieren" title="Aktualisieren" ${dis()}><span class="max-[359px]:hidden md:max-lg:hidden">Aktualisieren</span><span class="hidden max-[359px]:inline md:max-lg:inline text-xl leading-none" aria-hidden="true">↻</span></button>
     </div>
   </header>
-  <main class="max-w-5xl mx-auto px-4 pt-5 pb-28 md:pb-12 space-y-5">
+  <main class="max-w-5xl mx-auto px-4 pt-5 pb-[calc(7rem+env(safe-area-inset-bottom))] md:pb-12 space-y-5">
     ${S.loadError ? `<p class="panel border-bad p-4" role="alert">${esc(S.loadError)}</p>` : ''}
     ${views[S.tab]()}
   </main>
-  <nav class="md:hidden fixed bottom-0 inset-x-0 z-20 bg-panel border-t border-line grid grid-cols-5 pb-[env(safe-area-inset-bottom)]" aria-label="Hauptnavigation">${nav('min-h-14 text-sm font-bold border-t-3')}</nav>`;
+  <nav class="md:hidden fixed bottom-0 inset-x-0 z-20 bg-panel border-t border-line grid grid-cols-6 pb-[env(safe-area-inset-bottom)]" aria-label="Hauptnavigation">${nav('flex flex-col items-center justify-center gap-1 min-w-0 min-h-16 text-[11px] sm:text-sm leading-none font-bold border-t-3 active:bg-raised', true)}</nav>`;
 }
+
+const tabIcon = (id) => `<svg viewBox="0 0 24 24" class="size-6 ${S.tab === id ? 'text-f1' : ''}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${TAB_ICONS[id]}"/></svg>`;
 
 const syncButton = (main = false) => `<button class="btn ${main ? 'btn-main' : ''}" id="sync" data-act="sync" ${dis()}>Mit Jolpica synchronisieren</button>`;
 const syncLine = () => `<p id="sync-msg" class="hint" role="status">${esc(S.syncMsg)}</p>`;
@@ -822,7 +844,7 @@ function hiddenCard(p) {
 }
 
 const pickText = (pick, value) => (value === null || value === undefined || value === '' ? '–'
-  : pick.kind === 'text' ? esc(value) : pick.kind === 'number' ? esc(value) : bar(value) + esc(nameOf(value)));
+  : pick.kind === 'text' ? esc(value) : bar(value) + esc(nameOf(value)));
 
 // ---------- 8c. Rennwochenend-Tipps ----------
 function getRaceDraft(race) {
@@ -849,7 +871,6 @@ function viewRace() {
     let control;
     if (pick.kind === 'driver') control = `<select class="field" ${attrs}>${driverOptions(v)}</select>`;
     else if (pick.kind === 'any') control = `<select class="field" ${attrs}>${anyOptions(v)}</select>`;
-    else if (pick.kind === 'number') control = `<input class="field" type="number" inputmode="numeric" min="0" max="30" step="1" ${attrs} value="${esc(v ?? '')}">`;
     else control = `<textarea class="field" rows="2" maxlength="500" ${attrs}>${esc(v ?? '')}</textarea>`;
     return `<div class="${pick.kind === 'text' ? 'sm:col-span-full' : ''}"><label class="label" for="${id}">${pick.label}${locked ? ' (gesperrt)' : ''}</label>${control}</div>`;
   };
@@ -870,7 +891,7 @@ function viewRace() {
       </div>
       ${group('Sprint', ['sprint_pole', 'sprint_p1'], 'sm:grid-cols-2')}
       ${group('Qualifying', ['pole'], 'sm:grid-cols-2')}
-      ${group('Rennen', ['p1', 'p2', 'p3', 'dnf_count'], 'sm:grid-cols-2')}
+      ${group('Rennen', ['p1', 'p2', 'p3'], 'sm:grid-cols-2')}
       ${group('Bauchgefühl', ['good_surprise', 'big_flop', 'crazy_prediction'], 'sm:grid-cols-2')}
       ${visibilityFields(d, false)}
       ${formButtons('race', d, locks.revealed)}
@@ -1030,7 +1051,7 @@ function racePath(race, id) {
   const rows = (res(race).race || []).filter((x) => x.id === id || x.team === id);
   return rows.map((x) => {
     const start = x.grid ? 'P' + x.grid : 'Box';
-    const end = /^\d+$/.test(x.txt) ? 'P' + x.txt : { R: 'DNF', W: 'nicht gestartet', D: 'DSQ' }[x.txt] || x.txt;
+    const end = /^\d+$/.test(x.txt) ? 'P' + x.txt : { R: 'ausgeschieden', W: 'nicht gestartet', D: 'DSQ' }[x.txt] || x.txt;
     return `${x.id === id ? '' : shortOf(x.id) + ' '}${start} → ${end}`;
   }).join(', ');
 }
@@ -1070,7 +1091,7 @@ function viewRaceSheet() {
     const path = pick.kind === 'any' && r.value ? racePath(race, r.value) : '';
     const tint = r.points === null || r.how === 'none' ? '' : r.points > 0 ? 'bg-ok/10' : 'bg-bad/10';
     return `<td class="td ${tint}"><div class="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
-        <span class="font-semibold break-words min-w-0">${pick.kind === 'text' || pick.kind === 'number' ? pickText(pick, r.value) : r.value ? bar(r.value) + esc(shortOf(r.value)) : '–'}</span>${pointBadge(r.points, r.how)}</div>
+        <span class="font-semibold break-words min-w-0">${pick.kind === 'text' ? pickText(pick, r.value) : r.value ? bar(r.value) + esc(shortOf(r.value)) : '–'}</span>${pointBadge(r.points, r.how)}</div>
       ${path ? `<p class="hint">${esc(path)}</p>` : ''}
       ${canRate ? rateButtons(`data-act="rate" data-pred="${s.pred.id}" data-pick="${pick.key}"`, manual, [[0, '0 Punkte'], [1, '1 Punkt']]) : ''}</td>`;
   };
@@ -1083,7 +1104,7 @@ function viewRaceSheet() {
       <tbody>${picksFor(race).map((pick) => {
         const real = official(race, pick.key);
         return `<tr><th scope="row" class="td text-left"><span class="font-bold">${pick.label}</span>
-          <span class="block text-sm font-normal text-muted break-words">${!pick.auto ? 'von Hand gewertet' : real === null ? 'offen' : pick.kind === 'number' ? real : bar(real) + esc(shortOf(real))}</span></th>${scores.map((x) => cell(x, pick)).join('')}</tr>`;
+          <span class="block text-sm font-normal text-muted break-words">${!pick.auto ? 'von Hand gewertet' : real === null ? 'offen' : bar(real) + esc(shortOf(real))}</span></th>${scores.map((x) => cell(x, pick)).join('')}</tr>`;
       }).join('')}</tbody>
     </table></div>
   </section>
@@ -1176,7 +1197,243 @@ async function saveOverride(form) {
   if (ok) $modal.close();
 }
 
-// ---------- 8g. Mehr / Einstellungen ----------
+// ---------- 8g. Statistiken ----------
+// Alle Zahlen stammen aus raceScore(), seasonScore() und totals(). Supabase liefert versteckte Tipps
+// der anderen Person gar nicht erst aus (RLS), sie können hier also weder erscheinen noch mitzählen.
+
+const statDot = (p) => `<span class="inline-block size-2.5 rounded-full mr-1.5 shrink-0" style="background:${esc(p.avatar_color)}"></span>`;
+const isCounted = (s) => !!s.pred || s.changed;
+
+// WM-Tabelle nach einer früheren Runde, aus den gespeicherten Rennergebnissen nachgerechnet.
+// Bei Punktgleichheit zählen wie im Reglement die besseren Einzelplatzierungen.
+function standingsAfter(type, round) {
+  const rows = new Map();
+  for (const race of activeRaces().filter((r) => r.round <= round)) {
+    for (const kind of ['sprint', 'race']) {
+      for (const x of res(race)[kind] || []) {
+        const id = type === 'drivers' ? x.id : x.team;
+        if (!id) continue;
+        const row = rows.get(id) || { id, points: 0, places: [] };
+        if (/^\d+$/.test(x.txt)) row.points += WM_POINTS[kind][x.pos - 1] || 0;
+        if (kind === 'race' && x.pos) row.places[x.pos] = (row.places[x.pos] || 0) + 1;
+        rows.set(id, row);
+      }
+    }
+  }
+  const compare = (a, b) => {
+    if (a.points !== b.points) return b.points - a.points;
+    for (let i = 1; i < Math.max(a.places.length, b.places.length); i++) {
+      const diff = (b.places[i] || 0) - (a.places[i] || 0);
+      if (diff) return diff;
+    }
+    return 0;
+  };
+  return [...rows.values()].sort(compare).map((x, i) => ({ id: x.id, pos: i + 1 }));
+}
+
+// Kumulierte Punkte nach jedem gewerteten Rennen
+function statsTimeline() {
+  const races = activeRaces().filter((r) => hasResult(r) || S.profiles.some((p) => raceScore(r, p.id).points !== 0));
+  // Bis zum offiziellen WM-Stand nachrechnen, danach gilt der offizielle
+  const tables = races.map((r) => Object.fromEntries(['drivers', 'constructors'].map((type) => [type,
+    r.round < Number(S.standings[type]?.round) ? standingsAfter(type, r.round) : listOf(type)])));
+  const series = S.profiles.map((p) => {
+    const pred = seasonPred(p.id);
+    let points = 0;
+    const race = races.map((r) => (points += raceScore(r, p.id).points));
+    const all = races.map((r, i) => {
+      // Letzter Punkt = aktueller Spielstand, inklusive Bold Predictions und Korrekturen
+      if (i === races.length - 1) return totals(p.id).all;
+      const ranking = [...evalRanking(pred?.driver_ranking, 'drivers', tables[i].drivers), ...evalRanking(pred?.constructor_ranking, 'constructors', tables[i].constructors)];
+      return race[i] + sum(ranking.map((x) => x.points || 0));
+    });
+    return { p, race, all };
+  });
+  return { races, series };
+}
+
+function viewStats() {
+  if (!activeRaces().length) return `<h1 class="text-3xl font-black">Statistiken</h1>${emptySeason()}`;
+  const p = partner();
+  const missing = p ? activeRaces().filter((r) => hasResult(r) && !isCounted(raceScore(r, p.id))).length : 0;
+  return `<h1 class="text-3xl font-black">Statistiken ${S.settings.active_season}</h1>
+    ${missing ? `<p class="hint">🔒 Bei ${missing} gefahrenen Rennwochenende${missing === 1 ? '' : 'n'} hat ${esc(p.display_name)} nicht getippt oder den Tipp noch nicht freigegeben. Solche Tipps zählen hier nicht mit.</p>` : ''}
+    ${viewStatsTimeline()}
+    <div class="grid gap-5 lg:grid-cols-2 items-start">${viewStatsDuel()}${viewStatsSeason()}</div>
+    ${viewStatsHits()}
+    ${viewStatsOverrides()}`;
+}
+
+function viewStatsTimeline() {
+  const { races, series } = statsTimeline();
+  const mode = S.statsMode;
+  const p = partner();
+  const hiddenSeason = mode === 'all' && p && !totals(p.id).seasonKnown;
+  return `<section class="panel p-5 space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <h2 class="title">Punkteverlauf</h2>
+      <div class="flex flex-wrap gap-1">${[['race', 'Nur Rennwochenenden'], ['all', 'Inkl. Zwischenstand Jahres-Predictions']].map(([id, l]) => `<button class="seg text-left" id="stats-mode-${id}" data-act="stats-mode" data-id="${id}" aria-pressed="${mode === id}">${l}</button>`).join('')}</div>
+    </div>
+    ${!races.length ? '<p class="text-muted">Der Verlauf erscheint, sobald das erste Rennen gewertet ist.</p>' : `
+    <ul class="flex flex-wrap gap-x-6 gap-y-1">${series.map((s) => `<li class="flex items-center font-semibold">${statDot(s.p)}${esc(s.p.display_name)}<span class="font-black tabular-nums ml-2">${num(s[mode].at(-1))}</span></li>`).join('')}</ul>
+    ${typeof window.Chart === 'undefined' ? '<p class="text-note font-semibold">Das Diagramm konnte nicht geladen werden. Prüfe, ob ein Werbeblocker cdn.jsdelivr.net sperrt. Die Werte findest du in der Tabelle.</p>'
+      : '<div class="relative" style="height:18rem"><canvas id="stats-chart" role="img" aria-label="Liniendiagramm der kumulierten Punkte pro Rennen. Alle Werte stehen in der Tabelle darunter."></canvas></div>'}
+    ${mode === 'all' ? `<p class="hint">Der WM-Stand nach früheren Runden ist aus den Rennergebnissen nachgerechnet. Bold Predictions und Korrekturen der Jahres-Predictions zählen erst beim letzten Punkt.${hiddenSeason ? ` 🔒 Die Jahres-Predictions von ${esc(p.display_name)} fehlen oder sind noch versteckt und zählen nicht mit.` : ''}</p>` : ''}
+    <details><summary class="cursor-pointer font-semibold min-h-11 flex items-center underline">Werte als Tabelle</summary>
+      <table class="w-full table-fixed"><thead><tr><th class="th w-1/2 pl-0">Nach Rennen</th>${series.map((s) => `<th class="th text-right truncate">${esc(s.p.display_name)}</th>`).join('')}</tr></thead><tbody>
+      ${races.map((r, i) => `<tr><td class="td pl-0"><span class="text-muted tabular-nums">${r.round}.</span> ${esc(r.race_name)}</td>${series.map((s) => `<td class="td text-right font-bold tabular-nums">${num(s[mode][i])}</td>`).join('')}</tr>`).join('')}</tbody></table></details>`}
+  </section>`;
+}
+
+let statsChart = null;
+function drawStatsChart() {
+  statsChart?.destroy();
+  statsChart = null;
+  const canvas = document.getElementById('stats-chart');
+  if (!canvas) return;
+  const { races, series } = statsTimeline();
+  const muted = '#a5a5b4';
+  const font = { family: '"Titillium Web", system-ui, sans-serif', size: 13 };
+  const sameColor = series.length > 1 && series[0].p.avatar_color.toLowerCase() === series[1].p.avatar_color.toLowerCase();
+  statsChart = new window.Chart(canvas, {
+    type: 'line',
+    data: {
+      labels: ['Start', ...races.map((r) => 'R' + r.round)],
+      datasets: series.map((s, i) => ({
+        label: s.p.display_name, data: [0, ...s[S.statsMode]],
+        borderColor: s.p.avatar_color, backgroundColor: s.p.avatar_color, borderWidth: 2, tension: 0,
+        // Zweite Person mit eckigen Punkten, damit die Linien nicht nur an der Farbe erkennbar sind
+        pointStyle: i ? 'rectRot' : 'circle', pointRadius: races.length > 12 ? 3 : 4, pointHoverRadius: 7,
+        pointBorderColor: '#1a1a22', pointBorderWidth: 1, borderDash: i && sameColor ? [6, 4] : [],
+      })),
+    },
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x: { grid: { display: false }, border: { color: '#363643' }, ticks: { color: muted, font, maxRotation: 0, autoSkipPadding: 12 } },
+        y: { beginAtZero: true, grid: { color: '#2a2a35' }, border: { display: false }, ticks: { color: muted, font, precision: 0, maxTicksLimit: 6 } },
+      },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          backgroundColor: '#25252f', borderColor: '#363643', borderWidth: 1, padding: 10, usePointStyle: true,
+          titleColor: '#f4f4f6', bodyColor: '#f4f4f6', titleFont: { ...font, weight: '700' }, bodyFont: font,
+          callbacks: {
+            title: ([item]) => { const r = races[item.dataIndex - 1]; return r ? `${r.round}. ${r.race_name}` : 'Saisonstart'; },
+            label: (item) => {
+              const gain = item.dataIndex ? item.parsed.y - item.dataset.data[item.dataIndex - 1] : 0;
+              return ` ${item.dataset.label}: ${pts(item.parsed.y)}${item.dataIndex ? ` (${signed(gain)})` : ''}`;
+            },
+          },
+        },
+      },
+    },
+  });
+}
+
+function viewStatsDuel() {
+  const p = partner();
+  if (!p) return '<section class="panel p-5"><h2 class="title">Kopf an Kopf</h2><p class="text-muted mt-2">Dafür braucht es den zweiten Benutzer.</p></section>';
+  const done = activeRaces().filter(hasResult).map((race) => ({ race, a: raceScore(race, me().id), b: raceScore(race, p.id) }));
+  // Nur Wochenenden vergleichen, bei denen beide Wertungen sichtbar sind
+  const both = done.filter((x) => isCounted(x.a) && isCounted(x.b));
+  const wins = both.filter((x) => x.a.points > x.b.points).length;
+  const losses = both.filter((x) => x.a.points < x.b.points).length;
+  const open = both.filter((x) => x.a.open || x.b.open).length;
+  const ta = totals(me().id);
+  const tb = totals(p.id);
+  const lead = (diff) => (diff === 0 ? 'Gleichstand' : `${esc((diff > 0 ? me() : p).display_name)} +${num(Math.abs(diff))}`);
+  const extreme = (key, pick) => {
+    const list = done.filter((x) => isCounted(x[key]));
+    if (!list.length) return '<span class="text-muted">–</span>';
+    const best = pick(...list.map((x) => x[key].points));
+    const hits = list.filter((x) => x[key].points === best);
+    return `<span class="font-black tabular-nums">${pts(best)}</span><span class="hint block break-words">${esc(hits[0].race.race_name)}${hits.length > 1 ? ` und ${hits.length - 1} ${hits.length === 2 ? 'weiteres' : 'weitere'}` : ''}</span>`;
+  };
+  const tile = (value, label, dot = '') => `<div class="bg-asphalt rounded-md py-3 px-1 min-w-0"><p class="text-4xl font-black tabular-nums">${value}</p><p class="text-xs sm:text-sm text-muted truncate">${dot}${label}</p></div>`;
+  return `<section class="panel p-5 space-y-4">
+    <div><h2 class="title">Kopf an Kopf</h2><p class="hint">Wochenendsiege aus ${both.length} Rennen, bei denen beide Tipps sichtbar sind</p></div>
+    <div class="grid grid-cols-3 gap-2 text-center">${tile(wins, esc(me().display_name), statDot(me()))}${tile(both.length - wins - losses, 'Unentschieden')}${tile(losses, esc(p.display_name), statDot(p))}</div>
+    ${open ? `<p class="hint">Vorläufig: Bei ${open} Rennen fehlen noch Handwertungen.</p>` : ''}
+    <dl>
+      <div class="flex justify-between gap-4 py-2.5 border-t border-line"><dt class="text-muted">Vorsprung gesamt</dt><dd class="font-bold text-right">${lead(ta.all - tb.all)}</dd></div>
+      <div class="flex justify-between gap-4 py-2.5 border-t border-line"><dt class="text-muted">Vorsprung Rennwochenenden</dt><dd class="font-bold text-right">${lead(ta.racePoints - tb.racePoints)}</dd></div>
+    </dl>
+    ${ta.seasonKnown && !tb.seasonKnown ? `<p class="hint">🔒 Im Gesamtvorsprung fehlen die Jahres-Predictions von ${esc(p.display_name)}.</p>` : ''}
+    <table class="w-full table-fixed"><thead><tr><th class="th pl-0 w-[28%]">Rennen</th><th class="th truncate">${statDot(me())}${esc(me().display_name)}</th><th class="th pr-0 truncate">${statDot(p)}${esc(p.display_name)}</th></tr></thead><tbody>
+      <tr><th scope="row" class="td pl-0 text-left font-normal text-muted">Höchstes</th><td class="td">${extreme('a', Math.max)}</td><td class="td pr-0">${extreme('b', Math.max)}</td></tr>
+      <tr><th scope="row" class="td pl-0 text-left font-normal text-muted">Tiefstes</th><td class="td">${extreme('a', Math.min)}</td><td class="td pr-0">${extreme('b', Math.min)}</td></tr>
+    </tbody></table>
+  </section>`;
+}
+
+function viewStatsSeason() {
+  const scores = S.profiles.map((p) => ({ p, s: seasonScore(p.id) }));
+  const cell = (s, fn) => `<td class="td last:pr-0">${s.pred ? fn(s) : '<span class="text-muted" title="Kein Tipp oder noch versteckt">🔒</span>'}</td>`;
+  const count = (kind) => (s) => {
+    const hits = [...s.drivers, ...s.constructors].filter((r) => r.kind === kind);
+    return `<span class="font-black tabular-nums">${hits.length}</span> <span class="badge ${kind === 'exact' ? 'bg-exact/20 text-exact' : 'bg-ok/20 text-ok'}">+${num(sum(hits.map((r) => r.points)))}</span>`;
+  };
+  const bold = (s) => {
+    const rated = s.bold.filter((b) => b.points !== null && b.points !== undefined);
+    const points = sum(rated.map((b) => Number(b.points)));
+    return `<span class="font-black tabular-nums">${pts(points)}</span><span class="hint block">${s.bold.length ? `${rated.length} von ${s.bold.length} gewertet` : 'keine abgegeben'}</span>`;
+  };
+  const row = (label, fn) => `<tr><th scope="row" class="td pl-0 text-left font-normal text-muted">${label}</th>${scores.map(({ s }) => cell(s, fn)).join('')}</tr>`;
+  const list = listOf('drivers').length;
+  return `<section class="panel p-5 space-y-3">
+    <div><h2 class="title">Jahres-Predictions</h2><p class="hint">${!list ? 'Noch kein WM-Stand' : seasonFinal() ? 'Endstand' : `Zwischenstand nach Runde ${S.standings.drivers.round}`}</p></div>
+    <table class="w-full table-fixed"><thead><tr><th class="th pl-0 w-[34%]"><span class="sr-only">Wertung</span></th>${scores.map(({ p }) => `<th class="th last:pr-0 truncate">${statDot(p)}${esc(p.display_name)}</th>`).join('')}</tr></thead><tbody>
+      ${row('Exakte Treffer', count('exact'))}
+      ${row('±1 Platz', count('near'))}
+      ${row('Bold Predictions', bold)}
+      ${scores.some(({ s }) => s.changed) ? `<tr><th scope="row" class="td pl-0 text-left font-normal text-muted">Korrekturen</th>${scores.map(({ s }) => `<td class="td last:pr-0 font-bold tabular-nums">${s.changed ? signed(s.points - s.computed) : '–'}</td>`).join('')}</tr>` : ''}
+      <tr class="font-black"><th scope="row" class="td pl-0 text-left font-black">Total</th>${scores.map(({ s }) => `<td class="td last:pr-0 tabular-nums">${isCounted(s) ? num(s.points) : '🔒'}</td>`).join('')}</tr>
+    </tbody></table>
+    ${scores.some(({ s }) => !s.pred) ? '<p class="hint">🔒 Kein Tipp abgegeben oder noch nicht freigegeben.</p>' : ''}
+  </section>`;
+}
+
+function viewStatsHits() {
+  // Pro Person alle abgegebenen UND schon gewerteten Tipps
+  const rated = new Map(S.profiles.map((p) => [p.id, activeRaces().flatMap((r) => raceScore(r, p.id).rows).filter((r) => r.how !== 'none' && r.points !== null)]));
+  const line = (p, rows) => {
+    const hits = rows.filter((r) => r.points > 0).length;
+    const share = rows.length ? Math.round((hits / rows.length) * 100) : 0;
+    return `<div class="flex items-center gap-3 py-0.5">
+      <span class="w-20 truncate text-sm">${esc(p.display_name)}</span>
+      <span class="flex-1 h-2.5 rounded-sm bg-asphalt overflow-hidden" aria-hidden="true"><span class="block h-full rounded-sm" style="width:${share}%;background:${esc(p.avatar_color)}"></span></span>
+      <span class="w-24 text-right text-sm tabular-nums whitespace-nowrap">${rows.length ? `<b>${share} %</b> <span class="text-muted">${hits}/${rows.length}</span>` : '<span class="text-muted">–</span>'}</span></div>`;
+  };
+  const block = (label, test) => `<div><h3 class="font-bold mb-1">${label}</h3>${S.profiles.map((p) => line(p, rated.get(p.id).filter(test))).join('')}</div>`;
+  return `<section class="panel p-5 space-y-5">
+    <div><h2 class="title">Trefferquote pro Kategorie</h2><p class="hint">Richtige Tipps im Verhältnis zu allen abgegebenen, bereits gewerteten Tipps. Punktekorrekturen zählen hier nicht.</p></div>
+    ${block('Alle Kategorien', () => true)}
+    <div class="grid gap-x-8 gap-y-4 md:grid-cols-2 border-t border-line pt-4">${PICKS.map((pick) => block(pick.label, (r) => r.pick.key === pick.key)).join('')}</div>
+  </section>`;
+}
+
+function viewStatsOverrides() {
+  const who = (id) => S.profiles.find((p) => p.id === id);
+  const items = [...S.overrides].reverse().map((o) => {
+    const p = who(o.user_id);
+    const race = o.round === null ? null : S.races.find((r) => r.round === o.round);
+    const isTotal = o.mode === 'override_total';
+    const retired = o.round !== null && o.round >= RETIRED_ROUND;
+    const replaced = !isTotal && S.overrides.some((x) => x.mode === 'override_total' && x.user_id === o.user_id && x.round === o.round);
+    const where = o.round === null ? 'Jahres-Predictions' : retired ? race?.race_name || 'Abgesagtes Rennen' : `${o.round}. ${race?.race_name || 'Rennen'}`;
+    return `<li class="flex items-start gap-4 py-3 border-t border-line">
+      <div class="min-w-0 flex-1"><p class="font-semibold">${p ? statDot(p) + esc(p.display_name) : '?'} · ${esc(where)}</p>
+        <p class="break-words">«${esc(o.reason)}»</p>
+        <p class="hint">${esc(who(o.created_by)?.display_name || '?')}, ${fmtDay(o.created_at)}${retired ? ' (zählt nicht, Rennen abgesagt)' : replaced ? ' (zählt nicht, weil das Total überschrieben ist)' : ''}</p></div>
+      <span class="badge bg-note/20 text-note ${retired || replaced ? 'line-through' : ''}">${isTotal ? 'Total ' + num(Number(o.points_value)) : signed(Number(o.points_value))}</span></li>`;
+  }).join('');
+  return `<section class="panel p-5"><h2 class="title mb-3">Manuelle Punkteanpassungen</h2>
+    ${items ? `<ul>${items}</ul>` : '<p class="text-muted">Bisher wurde nichts von Hand angepasst.</p>'}</section>`;
+}
+
+// ---------- 8h. Mehr / Einstellungen ----------
 function viewSettings() {
   const s = S.settings;
   const years = [...new Set([2026, 2027, s.active_season, s.active_season + 1])].sort();
@@ -1198,7 +1455,6 @@ function viewSettings() {
         <button class="btn" id="save-profile" ${dis()}>Profil speichern</button>
       </form>
       <section class="panel p-5 space-y-3"><h2 class="title">Offizielle Daten</h2><p class="hint">Lädt Kalender, WM-Stände und Ergebnisse der aktiven Saison neu.</p>${syncButton()}${syncLine()}</section>
-      ${S.hasDnf ? '' : '<section class="panel p-5"><h2 class="title">DNF-Tipp ist noch aus</h2><p class="text-muted mt-1">Führe im Supabase SQL Editor die Datei f1_tippspiel_dnf_erweiterung.sql aus und lade die Seite neu. Danach erscheint das Feld «Anzahl DNFs» von selbst.</p></section>'}
       <button class="btn" data-act="logout">Abmelden</button>
     </div>
   </div>`;
@@ -1224,6 +1480,7 @@ const ACTIONS = {
   tab(el) { if (el.dataset.id === S.tab || !leaveForm()) return; S.tab = el.dataset.id; render(); window.scrollTo(0, 0); },
   standings(el) { S.standingsTab = el.dataset.id; render(); },
   'score-tab'(el) { S.scoreTab = el.dataset.id; render(); },
+  'stats-mode'(el) { S.statsMode = el.dataset.id; render(); },
   'pick-race'(el) { S.raceId = Number(el.dataset.id); render(); window.scrollTo(0, 0); },
   refresh: () => refresh(),
   restart: () => start(),
@@ -1276,7 +1533,7 @@ document.addEventListener('input', (ev) => {
   if (el.tagName === 'SELECT') return;
   if (el.dataset.pick) {
     const v = el.value.trim();
-    activeDraft()[el.dataset.pick] = v === '' ? null : el.type === 'number' ? Math.min(30, Math.max(0, Math.round(Number(v)))) : el.value.trim();
+    activeDraft()[el.dataset.pick] = v === '' ? null : v;
     setDirty();
   } else if (el.dataset.bold) { getSeasonDraft().bold[Number(el.dataset.bold)] = el.value; setDirty(); }
   else if (el.dataset.field === 'reveal_at') { activeDraft().reveal_at = localInputToIso(el.value); setDirty(); }
@@ -1359,6 +1616,35 @@ function tick() {
   [...document.getElementById('lights').children].forEach((el, i) => { el.style.background = i < lit ? 'var(--color-f1)' : ''; });
 }
 setInterval(tick, 1000);
+
+// ---------- App-Manifest für Android ----------
+// Wird hier erzeugt, damit weiterhin eine einzige Datei genügt.
+(function addManifest() {
+  if (!/^https?:$/.test(location.protocol)) return;
+  try {
+    const icon = (size) => {
+      const c = document.createElement('canvas');
+      c.width = c.height = size;
+      const g = c.getContext('2d');
+      const u = size / 32;
+      g.fillStyle = '#e10600'; g.fillRect(0, 0, size, size);
+      g.fillStyle = '#ffffff';
+      for (const [x, y, w, h] of [[8, 8, 6, 8], [20, 8, 4, 8], [14, 16, 6, 8], [8, 23, 6, 1]]) g.fillRect(x * u, y * u, w * u, h * u);
+      return { src: c.toDataURL('image/png'), sizes: `${size}x${size}`, type: 'image/png' };
+    };
+    const url = location.origin + location.pathname;
+    const icons = [icon(192), icon(512)];
+    const manifest = {
+      id: url, name: 'F1-Tippspiel', short_name: 'F1-Tippspiel', lang: 'de', start_url: url, scope: new URL('./', url).href,
+      display: 'standalone', background_color: '#0f0f14', theme_color: '#0f0f14',
+      icons: [...icons, { ...icons[1], purpose: 'maskable' }],
+    };
+    const link = document.createElement('link');
+    link.rel = 'manifest';
+    link.href = 'data:application/manifest+json,' + encodeURIComponent(JSON.stringify(manifest));
+    document.head.append(link);
+  } catch (e) { console.warn('Manifest nicht erzeugt:', e); }
+})();
 
 // =====================================================================
 // 10. START
