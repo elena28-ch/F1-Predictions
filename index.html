@@ -1,0 +1,1384 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f0f14">
+<meta name="robots" content="noindex">
+<title>F1-Tippspiel</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23e10600'/%3E%3Cpath d='M8 8h6v8H8zM20 8h4v8h-4zM14 16h6v8h-6zM8 24h6v-1H8z' fill='white'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Titillium+Web:wght@400;600;700;900&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+  /* Grundfarben ohne Tailwind, damit beim Laden nichts weiss aufblitzt */
+  html { background: #0f0f14; color: #f4f4f6; color-scheme: dark; }
+  [hidden] { display: none !important; }
+</style>
+<style type="text/tailwindcss">
+  @theme {
+    --font-sans: "Titillium Web", system-ui, sans-serif;
+    --color-asphalt: #0f0f14;
+    --color-panel: #1a1a22;
+    --color-raised: #25252f;
+    --color-line: #363643;
+    --color-muted: #a5a5b4;
+    --color-f1: #e10600;
+    --color-ok: #2fd36b;
+    --color-bad: #ff6b63;
+    --color-exact: #c78bff;
+    --color-note: #ffc83d;
+  }
+  @layer base {
+    body { @apply font-sans text-[16px] leading-snug min-h-screen; }
+    button, select, input, textarea { font: inherit; }
+    button { @apply cursor-pointer disabled:cursor-not-allowed; }
+    :focus-visible { @apply outline-2 outline-offset-2 outline-white; }
+    h1, h2, h3 { text-wrap: balance; }
+  }
+  @layer components {
+    .panel { @apply bg-panel border border-line rounded-lg; }
+    .title { @apply text-xl font-bold; }
+    .btn { @apply inline-flex items-center justify-center gap-2 min-h-11 px-4 rounded-md font-bold bg-raised border border-line hover:border-muted disabled:opacity-50; }
+    .btn-main { @apply bg-f1 border-f1 text-white hover:bg-[#ff1a12] hover:border-[#ff1a12]; }
+    .field { @apply w-full min-h-11 px-3 py-2 rounded-md bg-asphalt border border-line text-white disabled:opacity-60; }
+    .label { @apply block text-sm font-semibold text-muted mb-1; }
+    .hint { @apply text-sm text-muted; }
+    .seg { @apply min-h-11 px-4 rounded-md font-bold text-muted hover:text-white aria-pressed:bg-raised aria-pressed:text-white; }
+    .badge { @apply inline-flex items-center px-2 py-0.5 rounded text-sm font-bold whitespace-nowrap; }
+    .th { @apply text-left text-sm font-semibold text-muted px-3 py-2; }
+    .td { @apply px-3 py-2.5 align-top border-t border-line; }
+    .rate { @apply min-w-9 min-h-9 rounded font-bold border border-line bg-asphalt hover:border-muted; }
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<dialog id="modal" class="m-auto w-[min(32rem,calc(100vw-2rem))] max-h-[90vh] overflow-y-auto rounded-lg bg-panel text-white border border-line p-5 backdrop:bg-black/70"></dialog>
+<div id="toasts" role="status" aria-live="polite" class="fixed z-50 inset-x-4 bottom-24 md:bottom-6 flex flex-col items-center gap-2 pointer-events-none"></div>
+
+<script>
+// ╔══════════════════════════════════════════════════════════════════╗
+// ║  HIER DEINE SUPABASE-DATEN EINTRAGEN                             ║
+// ║  Supabase-Dashboard > Project Settings > Data API / API Keys     ║
+// ║  Nur den "anon"- bzw. "publishable"-Key verwenden,               ║
+// ║  NIEMALS den "service_role"- oder "secret"-Key!                  ║
+// ╚══════════════════════════════════════════════════════════════════╝
+const SUPABASE_URL = 'https://mpohwyyoxhgnrtotljra.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_2nPCaNEgK2jQvnA_nqgJNw_vFPWy7Gn';
+
+const JOLPICA_URL = 'https://api.jolpi.ca/ergast/f1/';
+
+// =====================================================================
+// 1. KONSTANTEN
+// =====================================================================
+
+const VISIBILITY = {
+  always: 'Sofort sichtbar',
+  at_quali: 'Ab Qualifying-Start',
+  at_race: 'Ab Rennstart',
+  both_ready: 'Erst wenn beide auf Bereit klicken',
+  custom_time: 'Eigenes Datum/Uhrzeit',
+};
+
+// kind: driver = Fahrer, any = Fahrer oder Team, text = Freitext, number = Zahl
+// auto: true = wird mit dem offiziellen Ergebnis verglichen
+// lock: welche Sperre im SQL-Schema für diesen Tipp gilt
+const PICKS = [
+  { key: 'sprint_pole', label: 'Sprint-Pole', kind: 'driver', auto: true, lock: 'sprint', sprint: true },
+  { key: 'sprint_p1', label: 'Sprint-Sieger', kind: 'driver', auto: true, lock: 'sprint', sprint: true },
+  { key: 'pole', label: 'Pole-Position', kind: 'driver', auto: true, lock: 'pole' },
+  { key: 'p1', label: 'P1', kind: 'driver', auto: true, lock: 'race' },
+  { key: 'p2', label: 'P2', kind: 'driver', auto: true, lock: 'race' },
+  { key: 'p3', label: 'P3', kind: 'driver', auto: true, lock: 'race' },
+  { key: 'dnf_count', label: 'Anzahl DNFs', kind: 'number', auto: true, lock: 'race', dnf: true },
+  { key: 'good_surprise', label: 'Good Surprise', kind: 'any', auto: false, lock: 'race' },
+  { key: 'big_flop', label: 'Big Flop', kind: 'any', auto: false, lock: 'race' },
+  { key: 'crazy_prediction', label: 'Crazy Prediction', kind: 'text', auto: false, lock: 'race' },
+];
+
+const SESSIONS = [
+  ['fp1', '1. Training'], ['fp2', '2. Training'], ['fp3', '3. Training'],
+  ['sprint_quali', 'Sprint-Qualifying'], ['sprint', 'Sprint'],
+  ['quali', 'Qualifying'], ['race', 'Rennen'],
+];
+
+const TEAM_COLORS = {
+  mercedes: '#27f4d2', ferrari: '#e80020', mclaren: '#ff8000', red_bull: '#3671c6', rb: '#6c98ff',
+  aston_martin: '#229971', alpine: '#00a1e8', williams: '#64c4ff', haas: '#b6babd',
+  audi: '#f50537', sauber: '#52e252', cadillac: '#d4af37',
+};
+
+const TABS = [
+  ['overview', 'Übersicht'], ['race', 'Rennen'], ['season', 'Saison'],
+  ['score', 'Punkte'], ['settings', 'Mehr'],
+];
+
+const RETIRED_ROUND = 1000; // Runden ab hier: aus dem Kalender gefallene Rennen
+
+// =====================================================================
+// 2. ZUSTAND
+// =====================================================================
+
+const S = {
+  user: null, loading: true, busy: false, loadError: '', loadedAt: 0,
+  settings: null, profiles: [], races: [], standings: {}, racePreds: [], seasonPreds: [], overrides: [],
+  hasDnf: false,
+  tab: 'overview', standingsTab: 'drivers', scoreTab: 'race', raceId: null,
+  raceDraft: null, seasonDraft: null, dirty: false, syncMsg: '',
+};
+let sb = null;
+const $app = document.getElementById('app');
+const $modal = document.getElementById('modal');
+
+// =====================================================================
+// 3. KLEINE HELFER
+// =====================================================================
+
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const num = (v) => new Intl.NumberFormat('de-CH', { maximumFractionDigits: 2 }).format(v);
+const signed = (v) => (v > 0 ? '+' : v < 0 ? '−' : '±') + num(Math.abs(v));
+const pts = (v) => `${num(v)} ${Math.abs(v) === 1 ? 'Punkt' : 'Punkte'}`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sum = (list) => list.reduce((a, b) => a + b, 0);
+const past = (iso) => !!iso && Date.now() >= new Date(iso).getTime();
+
+const fmt = (iso, opts) => new Intl.DateTimeFormat('de-CH', opts).format(new Date(iso));
+const fmtDateTime = (iso) => fmt(iso, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+const fmtLong = (iso) => fmt(iso, { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+const fmtDay = (iso) => fmt(iso, { day: 'numeric', month: 'short' });
+const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+// <input type="datetime-local"> arbeitet mit lokaler Zeit ohne Zeitzone.
+function isoToLocalInput(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+const localInputToIso = (v) => (v ? new Date(v).toISOString() : null);
+
+// localStorage kann gesperrt sein; dann läuft die App einfach ohne gemerkte Werte.
+const remember = {
+  get(k, fallback) { try { return localStorage.getItem('f1tipp_' + k) ?? fallback; } catch { return fallback; } },
+  set(k, v) { try { localStorage.setItem('f1tipp_' + k, v); } catch { /* egal */ } },
+};
+
+function toast(text, type = 'ok') {
+  const el = document.createElement('div');
+  el.className = `max-w-lg px-4 py-3 rounded-md font-semibold shadow-lg border ${type === 'error' ? 'bg-[#4a1512] border-bad' : 'bg-[#12381f] border-ok'} text-white`;
+  el.textContent = text;
+  document.getElementById('toasts').append(el);
+  setTimeout(() => el.remove(), type === 'error' ? 8000 : 3500);
+}
+
+// Übersetzt technische Fehler in verständliches Deutsch.
+function errText(e) {
+  const m = String(e?.message || e || '');
+  if (/invalid login credentials/i.test(m)) return 'E-Mail oder Passwort stimmt nicht.';
+  if (/email not confirmed/i.test(m)) return 'Diese E-Mail ist noch nicht bestätigt. Aktiviere im Supabase-Dashboard «Auto Confirm User» für den Benutzer.';
+  if (/failed to fetch|networkerror|load failed|network request/i.test(m)) return 'Keine Verbindung zu Supabase. Prüfe dein Internet und die SUPABASE_URL. Auf dem Gratis-Plan pausiert ein ungenutztes Projekt, dann musst du es im Dashboard wieder starten.';
+  if (/invalid api key|no api key/i.test(m)) return 'Der SUPABASE_ANON_KEY ist ungültig.';
+  if (/jwt expired|invalid jwt/i.test(m)) return 'Deine Anmeldung ist abgelaufen. Bitte melde dich neu an.';
+  if (e?.code === 'PGRST205' || e?.code === '42P01') return 'Die Tabellen fehlen in Supabase. Führe zuerst das SQL-Schema im SQL Editor aus.';
+  if (e?.code === '42501') return 'Supabase hat den Zugriff verweigert. Dein Benutzer hat für diese Aktion keine Rechte.';
+  if (/race_podium_distinct/.test(m)) return 'P1, P2 und P3 müssen verschiedene Fahrer sein.';
+  return m || 'Unbekannter Fehler.';
+}
+
+async function q(promise) {
+  const { data, error } = await promise;
+  if (error) throw error;
+  return data;
+}
+
+// Führt eine Aktion aus, sperrt solange die Knöpfe und zeigt Fehler an.
+async function run(fn, okText) {
+  if (S.busy) return false;
+  S.busy = true; render();
+  try {
+    await fn();
+    if (okText) toast(okText);
+    return true;
+  } catch (e) {
+    console.error(e);
+    toast(errText(e), 'error');
+    return false;
+  } finally {
+    S.busy = false; render();
+  }
+}
+
+// =====================================================================
+// 4. DATEN AUS SUPABASE LADEN
+// =====================================================================
+
+async function loadAll() {
+  const settings = await q(sb.from('app_settings').select('*').eq('id', 1).maybeSingle());
+  const profiles = await q(sb.from('profiles').select('*').order('created_at'));
+  if (!settings || !profiles.some((p) => p.id === S.user.id)) {
+    Object.assign(S, { settings: null, profiles });
+    throw new Error('Dein Benutzer hat kein Spielerprofil. Lege die Benutzer erst nach dem Ausführen des SQL-Schemas an, oder führe das Skript nochmals aus.');
+  }
+  const season = settings.active_season;
+  const dnfCheck = await sb.from('race_predictions').select('dnf_count').limit(1);
+  const [races, standings, seasonPreds, overrides] = await Promise.all([
+    q(sb.from('races').select('*').eq('season', season).order('round')),
+    q(sb.from('standings_cache').select('*').eq('season', season)),
+    q(sb.from('seasonal_predictions').select('*').eq('season', season)),
+    q(sb.from('score_overrides').select('*').eq('season', season).order('created_at')),
+  ]);
+  const ids = races.map((r) => r.id);
+  const racePreds = ids.length ? await q(sb.from('race_predictions').select('*').in('race_id', ids)) : [];
+
+  const seasonChanged = S.settings && S.settings.active_season !== season;
+  Object.assign(S, {
+    settings, races, seasonPreds, overrides, racePreds,
+    // Eigenes Profil immer zuerst
+    profiles: [...profiles].sort((a, b) => (b.id === S.user.id) - (a.id === S.user.id)),
+    hasDnf: !dnfCheck.error,
+    standings: Object.fromEntries(standings.map((s) => [s.type, { ...s.data_json, updated_at: s.updated_at }])),
+    loadedAt: Date.now(), loadError: '',
+  });
+  if (seasonChanged) { S.raceId = null; S.dirty = false; }
+  if (!activeRaces().some((r) => r.id === S.raceId)) S.raceId = defaultRace()?.id ?? null;
+  if (!S.dirty) { S.raceDraft = null; S.seasonDraft = null; }
+}
+
+async function start() {
+  S.loading = true; render();
+  try { await loadAll(); } catch (e) { console.error(e); S.loadError = errText(e); }
+  S.loading = false; render();
+}
+
+const refresh = () => run(loadAll);
+
+// =====================================================================
+// 5. ABGELEITETE DATEN
+// =====================================================================
+
+const activeRaces = () => S.races.filter((r) => r.round < RETIRED_ROUND);
+const raceById = (id) => S.races.find((r) => r.id === id);
+const res = (race) => race?.results_json || {};
+const hasResult = (race) => !!res(race).race?.length;
+const isSprint = (race) => !!(race.sprint_at || race.sprint_quali_at || res(race).sprint?.length);
+const isTestSeason = () => S.settings.test_season === S.settings.active_season;
+const me = () => S.profiles.find((p) => p.id === S.user.id);
+const partner = () => S.profiles.find((p) => p.id !== S.user.id);
+const racePred = (raceId, userId) => S.racePreds.find((p) => p.race_id === raceId && p.user_id === userId);
+const seasonPred = (userId) => S.seasonPreds.find((p) => p.user_id === userId);
+const picksFor = (race) => PICKS.filter((p) => (!p.sprint || isSprint(race)) && (!p.dnf || S.hasDnf));
+
+function sessionTime(race, key) {
+  if (key === 'fp2' || key === 'fp3') return res(race).sessions?.[key] || null;
+  return race[key + '_at'];
+}
+const sessionsOf = (race) => SESSIONS.map(([key, label]) => ({ key, label, at: sessionTime(race, key) })).filter((s) => s.at);
+
+function nextSession() {
+  let best = null;
+  for (const race of activeRaces()) {
+    for (const s of sessionsOf(race)) {
+      if (!past(s.at) && (!best || s.at < best.at)) best = { ...s, at: s.at, race };
+    }
+  }
+  return best;
+}
+
+function defaultRace() {
+  const races = activeRaces();
+  // Bis 6 Stunden nach Rennstart gilt ein Rennen noch als aktuell.
+  return races.find((r) => !hasResult(r) && (!r.race_at || Date.now() < new Date(r.race_at).getTime() + 6 * 3600e3)) || races.at(-1);
+}
+
+// ---------- Fahrer und Teams ----------
+const listOf = (type) => S.standings[type]?.list || [];
+const entrants = (type) => S.standings[type]?.entrants || [];
+const prettyId = (id) => String(id).split('_').map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+const driver = (id) => entrants('drivers').find((d) => d.id === id);
+const team = (id) => entrants('constructors').find((t) => t.id === id);
+const nameOf = (id) => (id ? driver(id)?.name || team(id)?.name || prettyId(id) : '–');
+const shortOf = (id) => (id ? driver(id)?.family || team(id)?.name || prettyId(id) : '–');
+const colorOf = (id) => TEAM_COLORS[driver(id)?.team || id] || '#6b6b7b';
+const bar = (id) => `<span class="inline-block w-1 h-[1em] rounded-sm align-[-0.12em] mr-2 shrink-0" style="background:${colorOf(id)}"></span>&#8288;`;
+
+function driverOptions(selected, labelExtra = () => '') {
+  const list = entrants('drivers');
+  const known = !selected || list.some((d) => d.id === selected);
+  return `<option value="">– wählen –</option>`
+    + (known ? '' : `<option value="${esc(selected)}" selected>${esc(prettyId(selected))}</option>`)
+    + list.map((d) => `<option value="${esc(d.id)}" ${d.id === selected ? 'selected' : ''}>${esc(d.name)}${d.team ? ' · ' + esc(nameOf(d.team)) : ''}${esc(labelExtra(d.id))}</option>`).join('');
+}
+function teamOptions(selected, labelExtra = () => '') {
+  const list = entrants('constructors');
+  const known = !selected || list.some((d) => d.id === selected);
+  return `<option value="">– wählen –</option>`
+    + (known ? '' : `<option value="${esc(selected)}" selected>${esc(prettyId(selected))}</option>`)
+    + list.map((t) => `<option value="${esc(t.id)}" ${t.id === selected ? 'selected' : ''}>${esc(t.name)}${esc(labelExtra(t.id))}</option>`).join('');
+}
+function anyOptions(selected) {
+  const opt = (x) => `<option value="${esc(x.id)}" ${x.id === selected ? 'selected' : ''}>${esc(x.name)}</option>`;
+  const known = !selected || driver(selected) || team(selected);
+  return `<option value="">– wählen –</option>`
+    + (known ? '' : `<option value="${esc(selected)}" selected>${esc(prettyId(selected))}</option>`)
+    + `<optgroup label="Fahrer">${entrants('drivers').map(opt).join('')}</optgroup>`
+    + `<optgroup label="Teams">${entrants('constructors').map(opt).join('')}</optgroup>`;
+}
+
+// ---------- Sperren (gleiche Logik wie die Trigger im SQL-Schema) ----------
+function raceLocks(race) {
+  if (isTestSeason()) return { sprint: false, pole: false, race: false, all: false };
+  const mine = racePred(race.id, S.user.id);
+  const other = partner() && racePred(race.id, partner().id);
+  const revealed = !!(mine?.ready_to_reveal && other?.ready_to_reveal);
+  const quali = race.quali_at || race.race_at;
+  const locks = {
+    sprint: revealed || past(race.sprint_quali_at || race.sprint_at || quali),
+    pole: revealed || past(quali),
+    race: revealed || past(S.settings.race_tips_lock === 'race' ? race.race_at : quali),
+  };
+  locks.all = locks.pole && locks.race && (!isSprint(race) || locks.sprint);
+  locks.revealed = revealed;
+  return locks;
+}
+function seasonStart(field) {
+  const times = S.races.map((r) => (field === 'quali' ? r.quali_at || r.race_at : r.race_at)).filter(Boolean).sort();
+  return times[0] || null;
+}
+function seasonLocked() {
+  if (isTestSeason()) return false;
+  const mine = seasonPred(S.user.id);
+  const other = partner() && seasonPred(partner().id);
+  return !!(mine?.ready_to_reveal && other?.ready_to_reveal) || past(mine?.locked_at) || past(seasonStart('quali'));
+}
+
+// =====================================================================
+// 6. PUNKTE
+// =====================================================================
+
+// Offizielles Ergebnis zu einem Tipp; null = noch nicht vorhanden
+function official(race, key) {
+  const r = res(race);
+  const at = (list, pos) => list?.find((x) => x.pos === pos)?.id ?? null;
+  switch (key) {
+    case 'pole': return at(r.qualifying, 1);
+    case 'p1': return at(r.race, 1);
+    case 'p2': return at(r.race, 2);
+    case 'p3': return at(r.race, 3);
+    // Jolpica liefert kein eigenes Sprint-Qualifying-Ergebnis: Startplatz 1 im Sprint zählt.
+    case 'sprint_pole': return r.sprint?.find((x) => x.grid === 1)?.id ?? null;
+    case 'sprint_p1': return at(r.sprint, 1);
+    // positionText "R" = ausgefallen. Nicht gestartete (W) und Disqualifizierte (D) zählen nicht.
+    case 'dnf_count': return r.race?.length ? r.race.filter((x) => x.txt === 'R').length : null;
+    default: return null;
+  }
+}
+
+// Ergebnis: { points: 0|1|null, how: 'auto'|'manual'|'open'|'none' }
+function evalPick(pred, race, pick) {
+  const value = pred[pick.key];
+  if (value === null || value === undefined || value === '') return { points: 0, how: 'none' };
+  const worth = Number(S.settings.scoring_rules?.race_correct_pick ?? 1);
+  const manual = pred.pick_results?.[pick.key];
+  if (typeof manual === 'boolean') return { points: manual ? worth : 0, how: 'manual' };
+  if (!pick.auto) return { points: null, how: 'open' };
+  const real = official(race, pick.key);
+  if (real === null) return { points: null, how: 'open' };
+  return { points: String(real) === String(value) ? worth : 0, how: 'auto' };
+}
+
+// Rechnet Korrekturen ein. Regel aus dem Schema: override_total ersetzt alles, sonst Summe der Deltas.
+function applyOverrides(userId, round, computed) {
+  const list = S.overrides.filter((o) => o.user_id === userId && o.round === round);
+  const total = list.find((o) => o.mode === 'override_total');
+  const deltas = list.filter((o) => o.mode === 'delta');
+  const points = total ? Number(total.points_value) : computed + sum(deltas.map((d) => Number(d.points_value)));
+  return { computed, total, deltas, list, points, changed: list.length > 0 };
+}
+
+function raceScore(race, userId) {
+  const pred = racePred(race.id, userId);
+  const rows = pred ? picksFor(race).map((pick) => ({ pick, value: pred[pick.key], ...evalPick(pred, race, pick) })) : [];
+  const open = rows.filter((r) => r.how === 'open').length;
+  return { pred, rows, open, ...applyOverrides(userId, race.round, sum(rows.map((r) => r.points || 0))) };
+}
+
+// Vergleicht immer mit der Position in der GESAMTEN WM-Tabelle.
+function evalRanking(ranking, type) {
+  const exact = Number(S.settings.scoring_rules?.seasonal_exact_position ?? 2);
+  const near = Number(S.settings.scoring_rules?.seasonal_off_by_one ?? 1);
+  const list = listOf(type);
+  return (ranking || []).map((id, i) => {
+    const tipped = i + 1;
+    if (!id) return { tipped, id: null, actual: null, points: 0, label: 'kein Tipp' };
+    if (!list.length) return { tipped, id, actual: null, points: null, label: 'offen' };
+    const actual = list.find((x) => x.id === id)?.pos ?? null;
+    if (actual === null) return { tipped, id, actual, points: 0, label: '0' };
+    const diff = Math.abs(actual - tipped);
+    if (diff === 0) return { tipped, id, actual, points: exact, label: `Exakt: +${num(exact)}`, kind: 'exact' };
+    if (diff === 1) return { tipped, id, actual, points: near, label: `±1 Platz: +${num(near)}`, kind: 'near' };
+    return { tipped, id, actual, points: 0, label: '0' };
+  });
+}
+
+function seasonScore(userId) {
+  const pred = seasonPred(userId);
+  const drivers = evalRanking(pred?.driver_ranking, 'drivers');
+  const constructors = evalRanking(pred?.constructor_ranking, 'constructors');
+  const bold = (pred?.bold_predictions || []).map((b, index) => ({ ...b, index }));
+  const computed = sum([...drivers, ...constructors, ...bold].map((r) => Number(r.points) || 0));
+  return { pred, drivers, constructors, bold, ...applyOverrides(userId, null, computed) };
+}
+
+function seasonFinal() {
+  const races = activeRaces();
+  const last = races.at(-1);
+  return !!last && hasResult(last) && Number(S.standings.drivers?.round) >= last.round
+    && Number(S.standings.constructors?.round) >= last.round;
+}
+
+function totals(userId) {
+  const racePoints = sum(activeRaces().map((r) => raceScore(r, userId).points));
+  const season = seasonScore(userId);
+  return { racePoints, season: season.points, seasonKnown: !!season.pred || season.changed, all: racePoints + season.points };
+}
+
+// =====================================================================
+// 7. JOLPICA-SYNCHRONISIERUNG
+// =====================================================================
+
+let lastRequest = 0;
+async function jolpica(path, params = '') {
+  const url = `${JOLPICA_URL}${path}/?limit=100${params}`;
+  for (let attempt = 0; ; attempt++) {
+    // Höchstens rund 3 Anfragen pro Sekunde (erlaubt sind 4)
+    const wait = lastRequest + 320 - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastRequest = Date.now();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20000);
+    let r;
+    try {
+      r = await fetch(url, { signal: ctrl.signal });
+      if (r.ok) return (await r.json()).MRData;
+    } catch (e) {
+      if (attempt < 1) { await sleep(1500); continue; }
+      if (e.name === 'AbortError') throw new Error('Die Jolpica-API antwortet nicht. Versuche es in ein paar Minuten nochmals.');
+      if (e instanceof SyntaxError) throw new Error('Die Jolpica-API hat eine unlesbare Antwort geschickt. Versuche es später nochmals.');
+      throw new Error('Keine Verbindung zur Jolpica-API. Prüfe dein Internet und versuche es nochmals.');
+    } finally { clearTimeout(timer); }
+    if (r.status === 429 && attempt < 3) {
+      const after = Number(r.headers.get('Retry-After')) || 2 ** (attempt + 1);
+      if (after <= 20) { progress(`Jolpica bremst uns kurz aus, weiter in ${after} s …`); await sleep(after * 1000); continue; }
+    }
+    if (r.status >= 500 && attempt < 2) { await sleep(2000); continue; }
+    if (r.status === 429) throw new Error('Das Stundenlimit der Jolpica-API ist erreicht. Versuche es in etwa einer Stunde nochmals.');
+    if (r.status === 404) throw new Error('Diese Daten gibt es bei Jolpica noch nicht.');
+    throw new Error(`Die Jolpica-API meldet einen Fehler (${r.status}). Versuche es später nochmals.`);
+  }
+}
+
+// Lädt alle Seiten und fügt Rennen zusammen, die über eine Seitengrenze gehen.
+async function jolpicaRaces(path, key) {
+  const byRound = new Map();
+  for (let offset = 0; ;) {
+    const d = await jolpica(path, `&offset=${offset}`);
+    for (const race of d.RaceTable?.Races || []) {
+      const round = Number(race.round);
+      byRound.set(round, [...(byRound.get(round) || []), ...(race[key] || [])]);
+    }
+    offset += Number(d.limit) || 100;
+    if (offset >= Number(d.total)) return byRound;
+  }
+}
+
+function progress(text) {
+  S.syncMsg = text;
+  const el = document.getElementById('sync-msg');
+  if (el) el.textContent = text;
+}
+
+const toIso = (s) => (s?.date && s?.time ? new Date(`${s.date}T${s.time}`).toISOString() : null);
+const intOrNull = (v) => (v === undefined || v === null || v === '' || Number.isNaN(Number(v)) ? null : Number(v));
+const slimResult = (x) => ({
+  pos: intOrNull(x.position), txt: x.positionText, id: x.Driver.driverId, team: x.Constructor?.constructorId,
+  grid: intOrNull(x.grid), laps: intOrNull(x.laps), status: x.status,
+});
+const slimDriver = (d, teamId) => ({ id: d.driverId, name: `${d.givenName} ${d.familyName}`, family: d.familyName, code: d.code || '', team: teamId || '' });
+
+async function fetchStandings(season) {
+  const d = await jolpica(`${season}/driverstandings`);
+  const c = await jolpica(`${season}/constructorstandings`);
+  const dl = d.StandingsTable?.StandingsLists?.[0];
+  const cl = c.StandingsTable?.StandingsLists?.[0];
+  return {
+    drivers: {
+      round: intOrNull(dl?.round) || 0,
+      list: (dl?.DriverStandings || []).map((x, i) => ({
+        ...slimDriver(x.Driver, x.Constructors?.at(-1)?.constructorId),
+        pos: intOrNull(x.position) ?? i + 1, points: Number(x.points), wins: Number(x.wins),
+      })),
+    },
+    constructors: {
+      round: intOrNull(cl?.round) || 0,
+      list: (cl?.ConstructorStandings || []).map((x, i) => ({
+        id: x.Constructor.constructorId, name: x.Constructor.name,
+        pos: intOrNull(x.position) ?? i + 1, points: Number(x.points), wins: Number(x.wins),
+      })),
+    },
+  };
+}
+
+async function syncStandings(season) {
+  const st = await fetchStandings(season);
+  const driversRaw = (await jolpica(`${season}/drivers`)).DriverTable?.Drivers || [];
+  const teamsRaw = (await jolpica(`${season}/constructors`)).ConstructorTable?.Constructors || [];
+  const merge = (list, extra) => [...list, ...extra.filter((e) => !list.some((x) => x.id === e.id))];
+  let drivers = merge(st.drivers.list, driversRaw.map((d) => slimDriver(d)));
+  let teams = merge(st.constructors.list, teamsRaw.map((t) => ({ id: t.constructorId, name: t.name })));
+  let from = season;
+  // Vor Saisonbeginn kennt Jolpica die Meldeliste oft noch nicht: Vorjahr als Auswahl anbieten.
+  if (!drivers.length || !teams.length) {
+    const prev = await fetchStandings(season - 1);
+    if (!drivers.length) { drivers = prev.drivers.list; from = season - 1; }
+    if (!teams.length) { teams = prev.constructors.list; from = season - 1; }
+  }
+  const slimD = drivers.map(({ id, name, family, code, team }) => ({ id, name, family, code, team }));
+  const slimT = teams.map(({ id, name }) => ({ id, name }));
+  const updated_at = new Date().toISOString();
+  await q(sb.from('standings_cache').upsert([
+    { season, type: 'drivers', data_json: { ...st.drivers, entrants: slimD, entrants_from: from }, updated_at },
+    { season, type: 'constructors', data_json: { ...st.constructors, entrants: slimT, entrants_from: from }, updated_at },
+  ], { onConflict: 'season,type' }));
+}
+
+// Verschiebt Jolpica die Rundennummern (Absagen, neue Termine), wandern die Zeilen mit,
+// damit Tipps und Korrekturen am richtigen Rennen hängen bleiben.
+async function alignRounds(season, calendar) {
+  const existing = await q(sb.from('races').select('id,round,race_name').eq('season', season));
+  const pairs = new Map(); // id -> neue Runde
+  const free = new Set(calendar.map((r) => Number(r.round)));
+  for (const row of existing) {
+    const hit = calendar.find((r) => r.raceName === row.race_name && free.has(Number(r.round)));
+    if (hit) { pairs.set(row.id, Number(hit.round)); free.delete(Number(hit.round)); }
+  }
+  // Umbenannte Rennen: gleiche Runde, die sonst niemand beansprucht
+  for (const row of existing) {
+    if (!pairs.has(row.id) && free.has(row.round)) { pairs.set(row.id, row.round); free.delete(row.round); }
+  }
+  const setRound = (id, round) => q(sb.from('races').update({ round }).eq('id', id));
+  const maxRound = Math.max(RETIRED_ROUND, ...existing.map((r) => r.round));
+  let spare = maxRound + 1;
+  let dropped = 0;
+  for (const row of existing.filter((r) => !pairs.has(r.id) && r.round < RETIRED_ROUND)) {
+    const { error } = await sb.from('races').delete().eq('id', row.id);
+    if (error) { await setRound(row.id, spare++); dropped++; } // hat Tipps: behalten, aber aus dem Kalender nehmen
+  }
+  const moving = existing.filter((r) => pairs.has(r.id) && pairs.get(r.id) !== r.round);
+  for (const row of moving) if (row.round < RETIRED_ROUND) await setRound(row.id, spare++);
+  for (const row of moving) await setRound(row.id, pairs.get(row.id));
+  return dropped;
+}
+
+async function syncSeason() {
+  const season = S.settings.active_season;
+  const notes = [];
+  let parts = 0;
+
+  progress('Kalender wird geladen …');
+  const calendar = (await jolpica(`${season}/races`)).RaceTable?.Races || [];
+  if (!calendar.length) {
+    notes.push(`Jolpica hat für ${season} noch keinen Kalender. Versuche es später nochmals.`);
+  } else {
+    const dropped = await alignRounds(season, calendar);
+    if (dropped) notes.push(`${dropped} abgesagte(s) Rennen mit Tipps wurde(n) aus dem Kalender genommen.`);
+
+    const fetchPart = async (label, path, key) => {
+      progress(`${label} werden geladen …`);
+      try { return await jolpicaRaces(`${season}/${path}`, key); }
+      catch (e) { notes.push(`${label} nicht aktualisiert: ${e.message}`); return new Map(); }
+    };
+    const race = await fetchPart('Rennergebnisse', 'results', 'Results');
+    const quali = await fetchPart('Qualifying-Ergebnisse', 'qualifying', 'QualifyingResults');
+    const sprint = await fetchPart('Sprint-Ergebnisse', 'sprint', 'SprintResults');
+
+    progress('Rennen werden gespeichert …');
+    const old = await q(sb.from('races').select('round,results_json').eq('season', season));
+    const now = new Date().toISOString();
+    const rows = calendar.map((r) => {
+      const round = Number(r.round);
+      const before = old.find((o) => o.round === round)?.results_json || {};
+      const pick = (map, key) => (map.get(round)?.length ? map.get(round).map(slimResult) : before[key] || []);
+      return {
+        season, round, race_name: r.raceName, circuit: r.Circuit?.circuitName || null,
+        fp1_at: toIso(r.FirstPractice), quali_at: toIso(r.Qualifying),
+        sprint_quali_at: toIso(r.SprintQualifying || r.SprintShootout), sprint_at: toIso(r.Sprint),
+        race_at: toIso(r), last_synced_at: now,
+        // FP2/FP3 haben im Schema keine eigene Spalte und liegen deshalb hier.
+        results_json: {
+          date: r.date, place: [r.Circuit?.Location?.locality, r.Circuit?.Location?.country].filter(Boolean).join(', '),
+          sessions: { fp2: toIso(r.SecondPractice), fp3: toIso(r.ThirdPractice) },
+          race: pick(race, 'race'), qualifying: pick(quali, 'qualifying'), sprint: pick(sprint, 'sprint'),
+        },
+      };
+    });
+    await q(sb.from('races').upsert(rows, { onConflict: 'season,round' }));
+    parts++;
+  }
+
+  progress('WM-Stände werden geladen …');
+  try { await syncStandings(season); parts++; }
+  catch (e) { notes.push(`WM-Stände nicht aktualisiert: ${errText(e)}`); }
+
+  await loadAll();
+  progress('');
+  if (parts === 2 && !notes.length) toast(`Saison ${season} ist synchronisiert.`);
+  else notes.forEach((n) => toast(n, 'error'));
+}
+
+// =====================================================================
+// 8. ANSICHTEN
+// =====================================================================
+
+function render() {
+  // Fokus und Cursor merken, weil der Inhalt neu aufgebaut wird
+  const a = document.activeElement;
+  const focus = a && a.id && $app.contains(a) ? { id: a.id, s: a.selectionStart, e: a.selectionEnd } : null;
+  $app.innerHTML = !sb ? viewConfig() : S.loading ? viewLoading() : !S.user ? viewLogin() : viewShell();
+  if (focus) {
+    const el = document.getElementById(focus.id);
+    if (el) { el.focus({ preventScroll: true }); try { if (focus.s != null) el.setSelectionRange(focus.s, focus.e); } catch { /* nicht jedes Feld kann das */ } }
+  }
+  tick();
+}
+
+const dis = (cond = false) => (S.busy || cond ? 'disabled' : '');
+
+function viewConfig() {
+  const missing = typeof window.supabase === 'undefined';
+  return `<main class="max-w-xl mx-auto p-6 pt-16">
+    <h1 class="text-3xl font-black mb-4">F1-Tippspiel</h1>
+    <div class="panel p-5 space-y-3">
+      ${missing
+        ? '<p class="font-bold">Supabase konnte nicht geladen werden.</p><p class="text-muted">Prüfe deine Internetverbindung und ob ein Werbeblocker cdn.jsdelivr.net sperrt. Lade danach die Seite neu.</p>'
+        : `<p class="font-bold">Noch nicht mit Supabase verbunden.</p>
+           <p class="text-muted">Öffne die Datei index.html in einem Texteditor und trage oben im Script deine <code class="text-white">SUPABASE_URL</code> und deinen <code class="text-white">SUPABASE_ANON_KEY</code> ein. Die URL beginnt mit https://. Beides steht im Supabase-Dashboard unter Project Settings.</p>`}
+    </div></main>`;
+}
+
+const viewLoading = () => `<main class="min-h-screen grid place-items-center"><p class="text-muted text-lg" role="status">Daten werden geladen …</p></main>`;
+
+function viewLogin() {
+  return `<main class="min-h-screen grid place-items-center p-4">
+    <form data-form="login" class="w-full max-w-sm">
+      <div class="flex gap-2 mb-6" aria-hidden="true">${'<span class="size-8 rounded-full bg-f1"></span>'.repeat(5)}</div>
+      <h1 class="text-4xl font-black mb-1">F1-Tippspiel</h1>
+      <p class="text-muted mb-6">Melde dich an, um zu tippen.</p>
+      <label class="label" for="email">E-Mail</label>
+      <input class="field mb-4" id="email" name="email" type="email" autocomplete="username" required>
+      <label class="label" for="password">Passwort</label>
+      <input class="field mb-5" id="password" name="password" type="password" autocomplete="current-password" required>
+      <button class="btn btn-main w-full" id="login-btn">Anmelden</button>
+      <p id="login-error" role="alert" class="text-bad font-semibold mt-4"></p>
+    </form></main>`;
+}
+
+function viewShell() {
+  if (S.loadError && !S.settings) {
+    return `<main class="max-w-xl mx-auto p-6 pt-16"><div class="panel p-5 space-y-4">
+      <h1 class="title">Die Daten konnten nicht geladen werden</h1><p class="text-muted">${esc(S.loadError)}</p>
+      <div class="flex gap-3"><button class="btn btn-main" data-act="restart">Nochmals versuchen</button><button class="btn" data-act="logout">Abmelden</button></div>
+    </div></main>`;
+  }
+  const views = { overview: viewOverview, race: viewRace, season: viewSeason, score: viewScore, settings: viewSettings };
+  const nav = (cls) => TABS.map(([id, label]) => `<button data-act="tab" data-id="${id}" ${S.tab === id ? 'aria-current="page"' : ''} class="${cls} ${S.tab === id ? 'text-white border-f1' : 'text-muted border-transparent hover:text-white'}">${label}</button>`).join('');
+  return `
+  <header class="border-b border-line bg-asphalt sticky top-0 z-20">
+    <div class="max-w-5xl mx-auto px-4 flex items-center gap-4 min-h-14">
+      <p class="font-black text-xl whitespace-nowrap">F1-Tippspiel <span class="text-f1">${S.settings.active_season}</span></p>
+      <nav class="hidden md:flex gap-1 self-stretch" aria-label="Hauptnavigation">${nav('px-3 font-bold border-b-3 min-h-14')}</nav>
+      <button class="btn ml-auto" id="refresh" data-act="refresh" ${dis()}>Aktualisieren</button>
+    </div>
+  </header>
+  <main class="max-w-5xl mx-auto px-4 pt-5 pb-28 md:pb-12 space-y-5">
+    ${S.loadError ? `<p class="panel border-bad p-4" role="alert">${esc(S.loadError)}</p>` : ''}
+    ${views[S.tab]()}
+  </main>
+  <nav class="md:hidden fixed bottom-0 inset-x-0 z-20 bg-panel border-t border-line grid grid-cols-5 pb-[env(safe-area-inset-bottom)]" aria-label="Hauptnavigation">${nav('min-h-14 text-sm font-bold border-t-3')}</nav>`;
+}
+
+const syncButton = (main = false) => `<button class="btn ${main ? 'btn-main' : ''}" id="sync" data-act="sync" ${dis()}>Mit Jolpica synchronisieren</button>`;
+const syncLine = () => `<p id="sync-msg" class="hint" role="status">${esc(S.syncMsg)}</p>`;
+
+function emptySeason() {
+  return `<section class="panel p-6 space-y-4 max-w-xl">
+    <h2 class="title">Noch keine Rennen für ${S.settings.active_season}</h2>
+    <p class="text-muted">Lade Kalender, WM-Stand und Ergebnisse von Jolpica. Das dauert etwa zehn Sekunden. Hat Jolpica den Kalender noch nicht, kannst du die Saison unter «Mehr» umstellen.</p>
+    ${syncButton(true)}${syncLine()}
+  </section>`;
+}
+
+// ---------- 8a. Übersicht ----------
+function viewOverview() {
+  if (!activeRaces().length) return emptySeason() + viewStandings();
+  const next = nextSession();
+  const race = next?.race || defaultRace();
+  return `
+  <div class="grid gap-5 lg:grid-cols-[3fr_2fr] items-start">
+    <section class="panel overflow-hidden">
+      <div class="p-5 border-b border-line">
+        ${next ? `
+          <p class="text-muted font-semibold">Runde ${race.round} · ${esc(res(race).place || race.circuit || '')}</p>
+          <h1 class="text-3xl font-black mt-1">${esc(race.race_name)}</h1>
+          <p class="mt-5 mb-2 font-semibold">${esc(next.label)} startet in</p>
+          <div id="countdown" data-at="${next.at}" class="grid grid-cols-4 gap-2 max-w-md text-center">
+            ${[['d', 'Tage'], ['h', 'Std.'], ['m', 'Min.'], ['s', 'Sek.']].map(([k, l]) => `<div class="bg-asphalt rounded-md py-3"><p id="cd-${k}" class="text-4xl font-black tabular-nums">–</p><p class="text-sm text-muted">${l}</p></div>`).join('')}
+          </div>
+          <div id="lights" class="flex gap-2 mt-4" title="Ein Licht pro Tag: Alle fünf leuchten in den letzten 24 Stunden vor der Session.">${'<span class="size-6 rounded-full bg-raised"></span>'.repeat(5)}</div>`
+        : `
+          <h1 class="text-3xl font-black">Saison ${S.settings.active_season} ist gefahren</h1>
+          <p class="text-muted mt-2">Es steht keine Session mehr an. Das letzte Rennen war ${esc(race.race_name)}. Du kannst weiterhin alle Rennen tippen und auswerten oder unter «Mehr» auf ${S.settings.active_season + 1} umstellen.</p>`}
+      </div>
+      <h2 class="font-bold px-5 pt-4">Sessions: ${esc(race.race_name)}</h2>
+      <ul class="px-5 pb-3">${sessionsOf(race).map((s) => `<li class="flex justify-between gap-3 py-2.5 border-b border-line last:border-0 ${past(s.at) ? 'text-muted' : ''} ${next && s.key === next.key ? 'font-bold' : ''}"><span>${s.label}</span><time datetime="${s.at}" class="tabular-nums">${fmtDateTime(s.at)}</time></li>`).join('') || '<li class="py-3 text-muted">Die genauen Zeiten sind noch nicht bekannt.</li>'}</ul>
+      <p class="hint px-5 pb-4">Zeiten in deiner Zeitzone (${esc(zone)}).</p>
+    </section>
+    <div class="space-y-5">
+      ${viewTotals()}
+      <section class="panel p-5 space-y-3">
+        <h2 class="title">Offizielle Daten</h2>
+        <p class="hint">${race.last_synced_at ? `Stand: ${fmtLong(race.last_synced_at)}` : 'Noch nie synchronisiert.'}</p>
+        ${syncButton()}${syncLine()}
+      </section>
+    </div>
+  </div>
+  ${viewStandings()}`;
+}
+
+function viewTotals() {
+  const live = seasonFinal() ? '' : ' (live)';
+  const rows = S.profiles.map((p) => ({ p, t: totals(p.id) })).sort((a, b) => b.t.all - a.t.all);
+  return `<section class="panel p-5">
+    <h2 class="title mb-3">Spielstand</h2>
+    <ul class="space-y-4">${rows.map(({ p, t }) => `<li class="flex items-center gap-3">
+      <span class="w-1.5 self-stretch rounded-sm" style="background:${esc(p.avatar_color)}"></span>
+      <div class="min-w-0 flex-1"><p class="font-bold text-lg truncate">${esc(p.display_name)}</p>
+        <p class="hint">Rennen ${num(t.racePoints)} · Saison${live} ${t.seasonKnown ? num(t.season) : 'noch offen'}</p></div>
+      <p class="text-4xl font-black tabular-nums">${num(t.all)}</p></li>`).join('')}</ul>
+    ${S.profiles.length < 2 ? '<p class="hint mt-3">Der zweite Benutzer fehlt noch. Lege ihn im Supabase-Dashboard unter Authentication an.</p>' : ''}
+  </section>`;
+}
+
+function viewStandings() {
+  const type = S.standingsTab;
+  const list = listOf(type);
+  const round = S.standings[type]?.round;
+  return `<section class="panel overflow-hidden">
+    <div class="p-5 pb-3 flex flex-wrap items-center gap-3 justify-between">
+      <div><h2 class="title">WM-Stand</h2>${list.length ? `<p class="hint">${seasonFinal() ? 'Endstand' : 'Zwischenstand'} nach Runde ${round}</p>` : ''}</div>
+      <div class="flex gap-1">${[['drivers', 'Fahrer'], ['constructors', 'Teams']].map(([id, l]) => `<button class="seg" data-act="standings" data-id="${id}" aria-pressed="${type === id}">${l}</button>`).join('')}</div>
+    </div>
+    ${list.length ? `<table class="w-full"><thead><tr><th class="th w-14">Platz</th><th class="th">${type === 'drivers' ? 'Fahrer' : 'Team'}</th><th class="th text-right">Siege</th><th class="th text-right">Punkte</th></tr></thead><tbody>
+      ${list.map((x) => `<tr><td class="td font-black tabular-nums">${x.pos}</td><td class="td">${bar(x.id)}<span class="font-semibold">${esc(x.name)}</span>${x.team ? `<span class="hint block pl-3">${esc(nameOf(x.team))}</span>` : ''}</td><td class="td text-right tabular-nums text-muted">${x.wins}</td><td class="td text-right tabular-nums font-bold">${num(x.points)}</td></tr>`).join('')}
+    </tbody></table>` : '<p class="px-5 pb-5 text-muted">Für diese Saison gibt es noch keinen WM-Stand.</p>'}
+  </section>`;
+}
+
+// ---------- 8b. Gemeinsame Bausteine der Tipp-Formulare ----------
+function raceSelect(id = 'race-select') {
+  return `<div class="max-w-md"><label class="label" for="${id}">Rennen</label>
+    <select class="field" id="${id}" data-change="race">${activeRaces().map((r) => `<option value="${r.id}" ${r.id === S.raceId ? 'selected' : ''}>${r.round}. ${esc(r.race_name)}${r.race_at ? ' · ' + fmtDay(r.race_at) : ''}${isSprint(r) ? ' · Sprint' : ''}</option>`).join('')}</select></div>`;
+}
+
+function visibilityFields(d, isSeason) {
+  const extra = isSeason ? { at_quali: 'Ab Qualifying-Start (1. Rennen)', at_race: 'Ab Rennstart (1. Rennen)' } : {};
+  return `<fieldset class="border-t border-line pt-4 space-y-3">
+    <legend class="sr-only">Sichtbarkeit</legend>
+    <div class="grid sm:grid-cols-2 gap-4">
+      <div><label class="label" for="vis">Wann darf ${esc(partner()?.display_name || 'die andere Person')} diesen Tipp sehen?</label>
+        <select class="field" id="vis" data-field="visibility_mode">${Object.entries(VISIBILITY).map(([k, l]) => `<option value="${k}" ${d.visibility_mode === k ? 'selected' : ''}>${extra[k] || l}</option>`).join('')}</select></div>
+      ${d.visibility_mode === 'custom_time' ? `<div><label class="label" for="reveal">Aufdecken am</label><input class="field" id="reveal" type="datetime-local" data-field="reveal_at" value="${isoToLocalInput(d.reveal_at)}"></div>` : ''}
+    </div>
+    <p class="hint">«Bereit» zählt nur, wenn beide es gedrückt haben. ${isTestSeason() ? '' : 'Danach sind beide Tipps fix und lassen sich nicht mehr ändern.'}</p>
+  </fieldset>`;
+}
+
+function formButtons(kind, d, revealed) {
+  return `<div class="flex flex-wrap gap-3 items-center">
+    <button class="btn btn-main" id="save-${kind}" data-act="save-${kind}" ${dis()}>Tipp speichern</button>
+    <button class="btn ${d.ready_to_reveal ? 'border-ok text-ok' : ''}" id="ready-${kind}" data-act="ready-${kind}" aria-pressed="${d.ready_to_reveal}" ${dis(revealed)}>${d.ready_to_reveal ? 'Du bist bereit ✓' : 'Speichern & Bereit'}</button>
+    ${d.ready_to_reveal && !revealed ? '<span class="hint">Nochmals klicken, um «Bereit» zurückzunehmen.</span>' : ''}
+    <span class="hint" id="dirty-note" ${S.dirty ? '' : 'hidden'}>Noch nicht gespeichert</span></div>`;
+}
+
+const testNote = () => (isTestSeason() ? `<p class="hint">Testmodus für ${S.settings.active_season}: Es gibt keine Tipp-Sperren, auch vergangene Rennen kannst du noch tippen.</p>` : '');
+
+function hiddenCard(p) {
+  return `<section class="panel p-6 text-center">
+    <p class="text-4xl mb-2" aria-hidden="true">🔒</p>
+    <h2 class="title">Tipp ist gesperrt &amp; noch versteckt</h2>
+    <p class="text-muted mt-2 max-w-sm mx-auto">${p ? esc(p.display_name) : 'Die andere Person'} hat noch nicht getippt oder den Tipp noch nicht freigegeben.</p></section>`;
+}
+
+const pickText = (pick, value) => (value === null || value === undefined || value === '' ? '–'
+  : pick.kind === 'text' ? esc(value) : pick.kind === 'number' ? esc(value) : bar(value) + esc(nameOf(value)));
+
+// ---------- 8c. Rennwochenend-Tipps ----------
+function getRaceDraft(race) {
+  if (S.raceDraft?.raceId !== race.id) {
+    const pred = racePred(race.id, S.user.id) || {};
+    S.raceDraft = { raceId: race.id, visibility_mode: pred.visibility_mode || remember.get('visibility', 'at_race'), reveal_at: pred.reveal_at || null, ready_to_reveal: !!pred.ready_to_reveal };
+    for (const p of PICKS) S.raceDraft[p.key] = pred[p.key] ?? null;
+  }
+  return S.raceDraft;
+}
+
+function viewRace() {
+  const race = raceById(S.raceId);
+  if (!race) return emptySeason();
+  const d = getRaceDraft(race);
+  const locks = raceLocks(race);
+  const p = partner();
+  const other = p && racePred(race.id, p.id);
+  const input = (pick) => {
+    const id = 'pick-' + pick.key;
+    const locked = locks[pick.lock];
+    const attrs = `id="${id}" data-pick="${pick.key}" ${dis(locked)}`;
+    const v = d[pick.key];
+    let control;
+    if (pick.kind === 'driver') control = `<select class="field" ${attrs}>${driverOptions(v)}</select>`;
+    else if (pick.kind === 'any') control = `<select class="field" ${attrs}>${anyOptions(v)}</select>`;
+    else if (pick.kind === 'number') control = `<input class="field" type="number" inputmode="numeric" min="0" max="30" step="1" ${attrs} value="${esc(v ?? '')}">`;
+    else control = `<textarea class="field" rows="2" maxlength="500" ${attrs}>${esc(v ?? '')}</textarea>`;
+    return `<div class="${pick.kind === 'text' ? 'sm:col-span-full' : ''}"><label class="label" for="${id}">${pick.label}${locked ? ' (gesperrt)' : ''}</label>${control}</div>`;
+  };
+  const group = (title, keys, cols) => {
+    const picks = picksFor(race).filter((x) => keys.includes(x.key));
+    return picks.length ? `<fieldset><legend class="font-bold mb-2">${title}</legend><div class="grid gap-3 ${cols}">${picks.map(input).join('')}</div></fieldset>` : '';
+  };
+  const deadline = S.settings.race_tips_lock === 'race' ? race.race_at : race.quali_at || race.race_at;
+  return `
+  <h1 class="text-3xl font-black">Rennwochenend-Tipps</h1>
+  ${raceSelect()}
+  <div class="grid gap-5 lg:grid-cols-[3fr_2fr] items-start">
+    <section class="panel p-5 space-y-5">
+      <div><h2 class="title">Dein Tipp: ${esc(race.race_name)}</h2>
+        ${testNote()}
+        ${!isTestSeason() && deadline ? `<p class="hint">${locks.all ? 'Die Tipps sind geschlossen. Sichtbarkeit und «Bereit» kannst du noch ändern.' : `Tippen bis ${fmtDateTime(deadline)}${isSprint(race) && race.sprint_quali_at ? `, Sprint bis ${fmtDateTime(race.sprint_quali_at)}` : ''}.`}</p>` : ''}
+        ${!entrants('drivers').length ? '<p class="text-note font-semibold mt-2">Die Fahrerliste fehlt noch. Synchronisiere zuerst mit Jolpica.</p>' : ''}
+      </div>
+      ${group('Sprint', ['sprint_pole', 'sprint_p1'], 'sm:grid-cols-2')}
+      ${group('Qualifying', ['pole'], 'sm:grid-cols-2')}
+      ${group('Rennen', ['p1', 'p2', 'p3', 'dnf_count'], 'sm:grid-cols-2')}
+      ${group('Bauchgefühl', ['good_surprise', 'big_flop', 'crazy_prediction'], 'sm:grid-cols-2')}
+      ${visibilityFields(d, false)}
+      ${formButtons('race', d, locks.revealed)}
+    </section>
+    ${other ? `<section class="panel p-5"><h2 class="title mb-3">Tipp von ${esc(p.display_name)}</h2>
+      <dl>${picksFor(race).map((pick) => `<div class="flex justify-between gap-4 py-2.5 border-t border-line"><dt class="text-muted shrink-0">${pick.label}</dt><dd class="font-semibold text-right break-words min-w-0">${pickText(pick, other[pick.key])}</dd></div>`).join('')}</dl></section>` : hiddenCard(p)}
+  </div>`;
+}
+
+async function saveRace(ready) {
+  const race = raceById(S.raceId);
+  const d = getRaceDraft(race);
+  if (d.visibility_mode === 'custom_time' && !d.reveal_at) throw new Error('Bitte wähle Datum und Uhrzeit fürs Aufdecken.');
+  const picks = picksFor(race);
+  if (ready && !picks.some((p) => d[p.key] !== null)) throw new Error('Gib zuerst mindestens einen Tipp ab.');
+  const locks = raceLocks(race);
+  // Aktuellen Stand holen, damit Wertungen der anderen Person nicht überschrieben werden
+  const current = await q(sb.from('race_predictions').select('*').eq('race_id', race.id).eq('user_id', S.user.id).maybeSingle());
+  const row = {
+    user_id: S.user.id, race_id: race.id, visibility_mode: d.visibility_mode,
+    reveal_at: d.visibility_mode === 'custom_time' ? d.reveal_at : null, ready_to_reveal: ready,
+  };
+  const results = { ...(current?.pick_results || {}) };
+  let resultsChanged = false;
+  for (const p of picks) {
+    if (locks[p.lock]) continue; // Gesperrte Felder gar nicht erst mitschicken
+    row[p.key] = d[p.key];
+    // Geänderter Tipp: alte Handwertung gilt nicht mehr
+    if (current && (current[p.key] ?? null) !== d[p.key] && p.key in results) { delete results[p.key]; resultsChanged = true; }
+  }
+  if (resultsChanged) row.pick_results = results;
+  await q(sb.from('race_predictions').upsert(row, { onConflict: 'user_id,race_id' }));
+  remember.set('visibility', d.visibility_mode);
+  S.dirty = false;
+  await loadAll();
+}
+
+// ---------- 8d. Saison-Tipps ----------
+function getSeasonDraft() {
+  if (S.seasonDraft?.season !== S.settings.active_season) {
+    const pred = seasonPred(S.user.id);
+    const fill = (list, key, max) => {
+      const saved = list || [];
+      const n = saved.length || Math.min(Number(remember.get(key, 3)) || 3, max || 3);
+      return Array.from({ length: n }, (_, i) => saved[i] ?? null);
+    };
+    S.seasonDraft = {
+      season: S.settings.active_season,
+      driver_ranking: fill(pred?.driver_ranking, 'nDrivers', entrants('drivers').length),
+      constructor_ranking: fill(pred?.constructor_ranking, 'nTeams', entrants('constructors').length),
+      bold: [0, 1, 2].map((i) => pred?.bold_predictions?.[i]?.text || ''),
+      visibility_mode: pred?.visibility_mode || 'at_race', reveal_at: pred?.reveal_at || null, ready_to_reveal: !!pred?.ready_to_reveal,
+    };
+  }
+  return S.seasonDraft;
+}
+
+function rankingFields(d, type, locked) {
+  const isD = type === 'drivers';
+  const key = isD ? 'driver_ranking' : 'constructor_ranking';
+  const list = d[key];
+  const max = Math.max(entrants(type).length, list.length);
+  const sizes = [...new Set([3, 5, 10, list.length, max])].filter((n) => n > 0 && n <= max).sort((a, b) => a - b);
+  const where = (id) => { const i = list.indexOf(id); return i >= 0 ? ` (P${i + 1})` : ''; };
+  return `<fieldset class="space-y-3">
+    <legend class="font-bold text-lg">${isD ? 'Fahrer-WM' : 'Konstrukteurs-WM'}</legend>
+    <div class="flex flex-wrap items-end gap-3">
+      <div class="w-44"><label class="label" for="size-${type}">Plätze tippen</label>
+        <select class="field" id="size-${type}" data-size="${key}" ${dis(locked)}>${sizes.map((n) => `<option value="${n}" ${n === list.length ? 'selected' : ''}>${n === max ? `Alle (${n})` : `Top ${n}`}</option>`).join('')}</select></div>
+      <button class="btn" id="prefill-${type}" data-act="prefill" data-id="${type}" ${dis(locked || !entrants(type).length)}>Leere Plätze auffüllen</button>
+    </div>
+    <ol class="space-y-2">${list.map((id, i) => `<li class="flex items-center gap-3">
+      <label class="w-9 text-right font-black tabular-nums" for="rank-${type}-${i}">P${i + 1}</label>
+      <span class="w-1 self-stretch rounded-sm" style="background:${id ? colorOf(id) : 'var(--color-line)'}"></span>
+      <select class="field" id="rank-${type}-${i}" data-rank="${key}" data-i="${i}" ${dis(locked)}>${isD ? driverOptions(id, where) : teamOptions(id, where)}</select></li>`).join('')}</ol>
+  </fieldset>`;
+}
+
+function viewSeason() {
+  const d = getSeasonDraft();
+  const locked = seasonLocked();
+  const p = partner();
+  const other = p && seasonPred(p.id);
+  const mine = seasonPred(S.user.id);
+  const revealed = !isTestSeason() && !!(mine?.ready_to_reveal && other?.ready_to_reveal);
+  const from = S.standings.drivers?.entrants_from;
+  const start = seasonStart('quali');
+  const list = (title, ids) => (ids?.length ? `<h3 class="font-bold mt-4 mb-1">${title}</h3><ol>${ids.map((id, i) => `<li class="flex gap-3 py-1.5 border-t border-line"><span class="w-8 font-black tabular-nums">P${i + 1}</span><span class="min-w-0">${id ? bar(id) + esc(nameOf(id)) : '–'}</span></li>`).join('')}</ol>` : '');
+  return `
+  <h1 class="text-3xl font-black">Saison-Tipps ${S.settings.active_season}</h1>
+  <div class="grid gap-5 lg:grid-cols-[3fr_2fr] items-start">
+    <section class="panel p-5 space-y-6">
+      <div><h2 class="title">Dein Tipp</h2>
+        <p class="hint">Exakter Platz: 2 Punkte. Ein Platz daneben: 1 Punkt. Wählst du jemanden doppelt, tauschen die beiden Plätze.</p>
+        ${testNote()}
+        ${!isTestSeason() ? `<p class="hint">${locked ? 'Die Saison-Tipps sind geschlossen. Sichtbarkeit und «Bereit» kannst du noch ändern.' : start ? `Tippen bis zum ersten Qualifying: ${fmtDateTime(start)}.` : 'Die Tipps schliessen mit dem ersten Qualifying der Saison.'}</p>` : ''}
+        ${from && from !== S.settings.active_season ? `<p class="text-note font-semibold mt-2">Jolpica kennt die Fahrer und Teams für ${S.settings.active_season} noch nicht. Du siehst die Liste von ${from}. Synchronisiere vor dem Saisonstart nochmals, damit Neulinge dabei sind.</p>` : ''}
+        ${!entrants('drivers').length ? '<p class="text-note font-semibold mt-2">Die Fahrerliste fehlt noch. Synchronisiere zuerst auf der Übersicht mit Jolpica.</p>' : ''}
+      </div>
+      ${rankingFields(d, 'drivers', locked)}
+      ${rankingFields(d, 'constructors', locked)}
+      <fieldset class="space-y-3"><legend class="font-bold text-lg">Bold Predictions</legend>
+        ${d.bold.map((t, i) => `<div><label class="label" for="bold-${i}">Bold Prediction ${i + 1}</label><textarea class="field" rows="2" maxlength="500" id="bold-${i}" data-bold="${i}" ${dis(locked)}>${esc(t)}</textarea></div>`).join('')}
+      </fieldset>
+      ${visibilityFields(d, true)}
+      ${formButtons('season', d, revealed)}
+    </section>
+    ${other ? `<section class="panel p-5"><h2 class="title">Tipp von ${esc(p.display_name)}</h2>
+      ${list('Fahrer-WM', other.driver_ranking)}${list('Konstrukteurs-WM', other.constructor_ranking)}
+      ${other.bold_predictions?.length ? `<h3 class="font-bold mt-4 mb-1">Bold Predictions</h3><ul>${other.bold_predictions.map((b) => `<li class="py-1.5 border-t border-line break-words">${esc(b.text || '–')}</li>`).join('')}</ul>` : ''}
+    </section>` : hiddenCard(p)}
+  </div>`;
+}
+
+async function saveSeason(ready) {
+  const d = getSeasonDraft();
+  if (d.visibility_mode === 'custom_time' && !d.reveal_at) throw new Error('Bitte wähle Datum und Uhrzeit fürs Aufdecken.');
+  const clean = (list) => (list.some(Boolean) ? list : []);
+  const empty = !d.driver_ranking.some(Boolean) && !d.constructor_ranking.some(Boolean) && !d.bold.some((t) => t.trim());
+  if (ready && empty) throw new Error('Gib zuerst mindestens einen Tipp ab.');
+  const row = {
+    user_id: S.user.id, season: d.season, visibility_mode: d.visibility_mode,
+    reveal_at: d.visibility_mode === 'custom_time' ? d.reveal_at : null, ready_to_reveal: ready,
+  };
+  if (!seasonLocked()) {
+    const current = await q(sb.from('seasonal_predictions').select('bold_predictions').eq('season', d.season).eq('user_id', S.user.id).maybeSingle());
+    row.driver_ranking = clean(d.driver_ranking);
+    row.constructor_ranking = clean(d.constructor_ranking);
+    // Punkte behalten, solange der Text gleich bleibt
+    row.bold_predictions = d.bold.map((t) => t.trim()).filter(Boolean).map((text) => ({
+      text, points: current?.bold_predictions?.find((b) => b.text === text)?.points ?? null,
+    }));
+  }
+  await q(sb.from('seasonal_predictions').upsert(row, { onConflict: 'user_id,season' }));
+  S.dirty = false;
+  await loadAll();
+}
+
+// ---------- 8e. Scoresheet ----------
+function viewScore() {
+  if (!activeRaces().length && S.scoreTab === 'race') return emptySeason();
+  return `<div class="flex flex-wrap items-center justify-between gap-3">
+      <h1 class="text-3xl font-black">Scoresheet</h1>
+      <div class="flex gap-1">${[['race', 'Rennwochenenden'], ['season', 'Jahres-Predictions']].map(([id, l]) => `<button class="seg" data-act="score-tab" data-id="${id}" aria-pressed="${S.scoreTab === id}">${l}</button>`).join('')}</div>
+    </div>
+    ${S.scoreTab === 'race' ? viewRaceSheet() : viewSeasonSheet()}`;
+}
+
+const pointBadge = (points, how) => {
+  if (how === 'none') return '<span class="badge bg-raised text-muted">0</span>';
+  if (points === null) return '<span class="badge bg-raised text-muted">offen</span>';
+  return points > 0 ? `<span class="badge bg-ok/20 text-ok">+${num(points)}</span>` : '<span class="badge bg-bad/20 text-bad">0</span>';
+};
+
+// Hilfe für Good Surprise / Big Flop: Startplatz und Ziel des getippten Fahrers oder Teams
+function racePath(race, id) {
+  const rows = (res(race).race || []).filter((x) => x.id === id || x.team === id);
+  return rows.map((x) => {
+    const start = x.grid ? 'P' + x.grid : 'Box';
+    const end = /^\d+$/.test(x.txt) ? 'P' + x.txt : { R: 'DNF', W: 'nicht gestartet', D: 'DSQ' }[x.txt] || x.txt;
+    return `${x.id === id ? '' : shortOf(x.id) + ' '}${start} → ${end}`;
+  }).join(', ');
+}
+
+function rateButtons(attrs, value, options) {
+  return `<span class="inline-flex flex-wrap gap-1 mt-1.5">${options.map(([v, label]) => `<button class="rate ${value === v ? (v ? 'bg-ok/20 border-ok text-ok' : 'bg-bad/20 border-bad text-bad') : 'text-muted'}" ${attrs} data-value="${v}" aria-pressed="${value === v}" aria-label="${label} geben" ${dis()}>${Number(v)}</button>`).join('')}
+    ${value === null ? '' : `<button class="rate text-muted" ${attrs} data-value="" aria-label="Wertung zurücksetzen" title="Wertung zurücksetzen" ${dis()}>×</button>`}</span>`;
+}
+
+function overrideNotes(score, userId, round) {
+  const who = (id) => esc(S.profiles.find((p) => p.id === id)?.display_name || '?');
+  const lines = score.list.map((o) => {
+    const isTotal = o.mode === 'override_total';
+    const ignored = !isTotal && score.total;
+    return `<li class="border-l-3 border-note pl-3 py-1">
+      <p class="font-semibold ${ignored ? 'line-through text-muted' : ''}">${isTotal ? `Total überschrieben: ${num(score.computed)} → ${num(Number(o.points_value))}` : `Korrektur: ${signed(Number(o.points_value))}`}</p>
+      <p class="break-words">«${esc(o.reason)}»</p>
+      <p class="hint">${who(o.created_by)}, ${fmtDay(o.created_at)}${ignored ? ' (zählt nicht, weil das Total überschrieben ist)' : ''}
+        <button class="underline hover:text-white ml-1 min-h-9" data-act="del-override" data-id="${o.id}" ${dis()}>Entfernen</button></p></li>`;
+  }).join('');
+  return `${lines ? `<ul class="space-y-3 mt-3">${lines}</ul>` : ''}
+    <button class="btn mt-3" data-act="override" data-user="${userId}" data-round="${round ?? ''}" ${dis()}>Punkte korrigieren</button>`;
+}
+
+const totalLine = (score) => `<p class="flex flex-wrap items-center gap-2"><span class="text-3xl font-black tabular-nums">${num(score.points)}</span>
+  ${score.changed ? `<span class="badge bg-note/20 text-note">Übersteuert</span><span class="hint">berechnet: ${num(score.computed)}</span>` : ''}</p>`;
+
+function viewRaceSheet() {
+  const race = raceById(S.raceId);
+  const scores = S.profiles.map((p) => ({ p, s: raceScore(race, p.id) }));
+  const started = past(race.race_at) || hasResult(race);
+  const cell = ({ s }, pick) => {
+    if (!s.pred) return '<td class="td text-muted">🔒</td>';
+    const r = s.rows.find((x) => x.pick.key === pick.key);
+    const manual = r.how === 'manual' ? (s.pred.pick_results[pick.key] ? 1 : 0) : null;
+    const canRate = r.how !== 'none' && (r.how === 'manual' || (started && r.how === 'open'));
+    const path = pick.kind === 'any' && r.value ? racePath(race, r.value) : '';
+    const tint = r.points === null || r.how === 'none' ? '' : r.points > 0 ? 'bg-ok/10' : 'bg-bad/10';
+    return `<td class="td ${tint}"><div class="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
+        <span class="font-semibold break-words min-w-0">${pick.kind === 'text' || pick.kind === 'number' ? pickText(pick, r.value) : r.value ? bar(r.value) + esc(shortOf(r.value)) : '–'}</span>${pointBadge(r.points, r.how)}</div>
+      ${path ? `<p class="hint">${esc(path)}</p>` : ''}
+      ${canRate ? rateButtons(`data-act="rate" data-pred="${s.pred.id}" data-pick="${pick.key}"`, manual, [[0, '0 Punkte'], [1, '1 Punkt']]) : ''}</td>`;
+  };
+  return `
+  ${raceSelect('score-race')}
+  ${!hasResult(race) ? '<p class="hint">Für dieses Rennen gibt es noch kein offizielles Ergebnis. Automatische Punkte erscheinen nach der nächsten Synchronisierung.</p>' : ''}
+  <section class="panel overflow-hidden"><div class="overflow-x-auto">
+    <table class="w-full table-fixed min-w-[22rem]">
+      <thead><tr><th class="th w-[30%]">Tipp / Ergebnis</th>${scores.map(({ p }) => `<th class="th truncate"><span class="inline-block size-2.5 rounded-full mr-1.5" style="background:${esc(p.avatar_color)}"></span>${esc(p.display_name)}</th>`).join('')}</tr></thead>
+      <tbody>${picksFor(race).map((pick) => {
+        const real = official(race, pick.key);
+        return `<tr><th scope="row" class="td text-left"><span class="font-bold">${pick.label}</span>
+          <span class="block text-sm font-normal text-muted break-words">${!pick.auto ? 'von Hand gewertet' : real === null ? 'offen' : pick.kind === 'number' ? real : bar(real) + esc(shortOf(real))}</span></th>${scores.map((x) => cell(x, pick)).join('')}</tr>`;
+      }).join('')}</tbody>
+    </table></div>
+  </section>
+  <div class="grid gap-5 md:grid-cols-2">${scores.map(({ p, s }) => `<section class="panel p-5">
+    <h2 class="title mb-1">${esc(p.display_name)}</h2>
+    ${s.pred || s.changed ? totalLine(s) : `<p class="text-muted">${p.id === S.user.id ? 'Du hast dieses Rennen nicht getippt.' : 'Tipp ist gesperrt &amp; noch versteckt.'}</p>`}
+    ${s.open && started ? `<p class="hint mt-1">${s.open} ${s.open === 1 ? 'Tipp ist' : 'Tipps sind'} noch nicht gewertet.</p>` : ''}
+    ${overrideNotes(s, p.id, race.round)}</section>`).join('')}</div>
+  <section class="panel overflow-hidden">
+    <h2 class="title p-5 pb-3">Alle Rennen</h2>
+    <table class="w-full table-fixed"><thead><tr><th class="th w-1/2">Rennen</th>${S.profiles.map((p) => `<th class="th text-right truncate">${esc(p.display_name)}</th>`).join('')}</tr></thead><tbody>
+    ${activeRaces().map((r) => `<tr class="${r.id === race.id ? 'bg-raised' : ''}"><td class="td"><button class="text-left hover:underline" data-act="pick-race" data-id="${r.id}"><span class="text-muted tabular-nums">${r.round}.</span> ${esc(r.race_name)}</button></td>
+      ${S.profiles.map((p) => { const s = raceScore(r, p.id); return `<td class="td text-right font-bold tabular-nums">${s.pred || s.changed ? num(s.points) : '<span class="text-muted">–</span>'}${s.changed ? '<span class="text-note" title="Übersteuert"> *</span>' : ''}</td>`; }).join('')}</tr>`).join('')}
+    <tr class="font-black"><td class="td">Total</td>${S.profiles.map((p) => `<td class="td text-right tabular-nums">${num(totals(p.id).racePoints)}</td>`).join('')}</tr>
+    </tbody></table>
+    <p class="hint px-5 py-3">* übersteuerter Wert</p>
+  </section>`;
+}
+
+function viewSeasonSheet() {
+  const final = seasonFinal();
+  const round = S.standings.drivers?.round;
+  const badge = (r) => `<span class="badge ${r.kind === 'exact' ? 'bg-exact/20 text-exact' : r.kind === 'near' ? 'bg-ok/20 text-ok' : r.points === 0 && r.id ? 'bg-bad/20 text-bad' : 'bg-raised text-muted'}">${r.label}</span>`;
+  const table = (title, rows, type) => (rows.length ? `<h3 class="font-bold mt-5 mb-1">${title}</h3>
+    <table class="w-full"><thead><tr><th class="th pl-0">Getippt</th><th class="th">${type === 'drivers' ? 'Fahrer' : 'Team'}</th><th class="th">WM</th><th class="th pr-0 text-right">Punkte</th></tr></thead><tbody>
+    ${rows.map((r) => `<tr><td class="td pl-0 font-black tabular-nums">P${r.tipped}</td><td class="td font-semibold">${r.id ? bar(r.id) + esc(shortOf(r.id)) : '–'}</td><td class="td tabular-nums">${r.actual ? 'P' + r.actual : '–'}</td><td class="td pr-0 text-right">${badge(r)}</td></tr>`).join('')}</tbody></table>` : '');
+  return `
+  <p>${!listOf('drivers').length ? '<span class="badge bg-raised text-muted">Noch kein WM-Stand</span>'
+    : final ? '<span class="badge bg-ok/20 text-ok">Endstand</span>'
+    : `<span class="badge bg-note/20 text-note">Live-Zwischenstand nach Runde ${round}</span> <span class="hint">Die Punkte ändern sich noch mit jedem Rennen.</span>`}</p>
+  <div class="grid gap-5 lg:grid-cols-2 items-start">${S.profiles.map((p) => {
+    const s = seasonScore(p.id);
+    if (!s.pred && p.id !== S.user.id && !s.changed) return hiddenCard(p);
+    return `<section class="panel p-5"><h2 class="title mb-1">${esc(p.display_name)}</h2>
+      ${s.pred || s.changed ? totalLine(s) : '<p class="text-muted">Du hast noch keine Saison-Tipps abgegeben.</p>'}
+      ${table('Fahrer-WM', s.drivers, 'drivers')}${table('Konstrukteurs-WM', s.constructors, 'constructors')}
+      ${s.bold.length ? `<h3 class="font-bold mt-5 mb-1">Bold Predictions</h3><ul>${s.bold.map((b) => {
+        const v = b.points === null || b.points === undefined ? null : Number(b.points);
+        return `<li class="py-3 border-t border-line"><div class="flex justify-between gap-3"><p class="font-semibold break-words min-w-0">${esc(b.text)}</p>${pointBadge(v, 'manual')}</div>
+          <div class="flex flex-wrap items-center gap-x-3">${rateButtons(`data-act="rate-bold" data-pred="${s.pred.id}" data-i="${b.index}"`, v, [[0, '0 Punkte'], [1, '1 Punkt'], [2, '2 Punkte']])}
+          <button class="hint underline hover:text-white min-h-9 mt-1.5" data-act="override" data-user="${p.id}" data-round="" data-reason="Bold Prediction ${b.index + 1}: " ${dis()}>Mit Notiz werten</button></div></li>`;
+      }).join('')}</ul>` : ''}
+      <div class="mt-5 border-t border-line pt-2">${overrideNotes(s, p.id, null)}</div></section>`;
+  }).join('')}</div>`;
+}
+
+// ---------- 8f. Fenster «Punkte korrigieren» ----------
+function openOverride({ user, round, reason = '' }) {
+  const p = S.profiles.find((x) => x.id === user);
+  const isSeason = round === null;
+  const score = isSeason ? seasonScore(user) : raceScore(activeRaces().find((r) => r.round === round), user);
+  const where = isSeason ? `Jahres-Predictions ${S.settings.active_season}` : activeRaces().find((r) => r.round === round).race_name;
+  $modal.innerHTML = `<form data-form="override" data-user="${user}" data-round="${round ?? ''}" class="space-y-4">
+    <div><h2 class="title">Punkte korrigieren</h2><p class="text-muted">${esc(p.display_name)} · ${esc(where)}</p></div>
+    <p>Berechnet: <b>${pts(score.computed)}</b>. Aktuell gültig: <b>${pts(score.points)}</b>.</p>
+    <fieldset class="space-y-2"><legend class="label">Art der Korrektur</legend>
+      <label class="flex items-center gap-3 min-h-11"><input type="radio" name="mode" value="delta" class="size-5 accent-f1" checked> Punkte dazugeben oder abziehen (+/−)</label>
+      <label class="flex items-center gap-3 min-h-11"><input type="radio" name="mode" value="override_total" class="size-5 accent-f1"> Gesamtpunktzahl direkt überschreiben</label></fieldset>
+    <div><label class="label" for="ov-points">Punkte (z.&nbsp;B. 1 oder -1)</label><input class="field" id="ov-points" name="points" type="number" step="any" min="-9999" max="9999" required></div>
+    <div><label class="label" for="ov-reason">Begründung (Pflicht)</label><textarea class="field" id="ov-reason" name="reason" rows="3" maxlength="500" required>${esc(reason)}</textarea></div>
+    <p id="ov-error" role="alert" class="text-bad font-semibold"></p>
+    <div class="flex gap-3 justify-end"><button type="button" class="btn" data-act="close-modal">Abbrechen</button><button class="btn btn-main">Korrektur speichern</button></div>
+  </form>`;
+  $modal.showModal();
+  document.getElementById('ov-points').focus();
+}
+
+async function saveOverride(form) {
+  const f = new FormData(form);
+  const round = form.dataset.round === '' ? null : Number(form.dataset.round);
+  const row = {
+    season: S.settings.active_season, round, user_id: form.dataset.user, mode: f.get('mode'),
+    points_value: Number(f.get('points')), reason: f.get('reason').trim(), created_by: S.user.id,
+  };
+  const fail = (t) => { document.getElementById('ov-error').textContent = t; };
+  if (f.get('points') === '' || Number.isNaN(row.points_value)) return fail('Bitte gib eine Zahl ein.');
+  if (row.mode === 'delta' && row.points_value === 0) return fail('Eine Korrektur um 0 Punkte ändert nichts.');
+  if (row.reason.replace(/^Bold Prediction \d+:/, '').trim() === '') return fail('Bitte gib eine Begründung an.');
+  const ok = await run(async () => {
+    if (row.mode === 'override_total') {
+      // Pro Spieler und Rennen gibt es höchstens ein Total: vorhandenes ersetzen
+      let find = sb.from('score_overrides').select('id').eq('season', row.season).eq('user_id', row.user_id).eq('mode', 'override_total');
+      find = round === null ? find.is('round', null) : find.eq('round', round);
+      const existing = await q(find.maybeSingle());
+      if (existing) await q(sb.from('score_overrides').update({ ...row, created_at: new Date().toISOString() }).eq('id', existing.id));
+      else await q(sb.from('score_overrides').insert(row));
+    } else await q(sb.from('score_overrides').insert(row));
+    await loadAll();
+  }, 'Korrektur gespeichert.');
+  if (ok) $modal.close();
+}
+
+// ---------- 8g. Mehr / Einstellungen ----------
+function viewSettings() {
+  const s = S.settings;
+  const years = [...new Set([2026, 2027, s.active_season, s.active_season + 1])].sort();
+  return `<h1 class="text-3xl font-black">Mehr</h1>
+  <div class="grid gap-5 md:grid-cols-2 items-start">
+    <form data-form="settings" class="panel p-5 space-y-4">
+      <div><h2 class="title">Spieleinstellungen</h2><p class="hint">Gelten für euch beide.</p></div>
+      <div><label class="label" for="season">Aktive Saison</label><select class="field" id="season" name="season">${years.map((y) => `<option ${y === s.active_season ? 'selected' : ''}>${y}</option>`).join('')}</select></div>
+      <div><label class="label" for="lock">Renn-Tipps schliessen mit</label><select class="field" id="lock" name="lock"><option value="quali" ${s.race_tips_lock === 'quali' ? 'selected' : ''}>Beginn des Qualifyings</option><option value="race" ${s.race_tips_lock === 'race' ? 'selected' : ''}>Rennstart</option></select>
+        <p class="hint mt-1">Pole schliesst immer mit dem Qualifying, Sprint-Tipps mit dem Sprint-Qualifying.</p></div>
+      <div><label class="label" for="test">Testmodus (keine Tipp-Sperren)</label><select class="field" id="test" name="test"><option value="">Aus</option>${years.map((y) => `<option value="${y}" ${y === s.test_season ? 'selected' : ''}>Saison ${y}</option>`).join('')}</select></div>
+      <button class="btn btn-main" id="save-settings" ${dis()}>Einstellungen speichern</button>
+    </form>
+    <div class="space-y-5">
+      <form data-form="profile" class="panel p-5 space-y-4">
+        <h2 class="title">Dein Profil</h2>
+        <div><label class="label" for="pname">Anzeigename</label><input class="field" id="pname" name="name" maxlength="40" required value="${esc(me().display_name)}"></div>
+        <div><label class="label" for="pcolor">Farbe</label><input class="h-11 w-20 rounded-md bg-asphalt border border-line p-1" id="pcolor" name="color" type="color" value="${esc(me().avatar_color)}"></div>
+        <button class="btn" id="save-profile" ${dis()}>Profil speichern</button>
+      </form>
+      <section class="panel p-5 space-y-3"><h2 class="title">Offizielle Daten</h2><p class="hint">Lädt Kalender, WM-Stände und Ergebnisse der aktiven Saison neu.</p>${syncButton()}${syncLine()}</section>
+      ${S.hasDnf ? '' : '<section class="panel p-5"><h2 class="title">DNF-Tipp ist noch aus</h2><p class="text-muted mt-1">Führe im Supabase SQL Editor die Datei f1_tippspiel_dnf_erweiterung.sql aus und lade die Seite neu. Danach erscheint das Feld «Anzahl DNFs» von selbst.</p></section>'}
+      <button class="btn" data-act="logout">Abmelden</button>
+    </div>
+  </div>`;
+}
+
+// =====================================================================
+// 9. EREIGNISSE
+// =====================================================================
+
+function setDirty() {
+  S.dirty = true;
+  const el = document.getElementById('dirty-note');
+  if (el) el.hidden = false;
+}
+// Verwirft ungespeicherte Eingaben nur nach Rückfrage.
+function leaveForm() {
+  if (S.dirty && !confirm('Deine Änderungen sind noch nicht gespeichert. Verwerfen?')) return false;
+  S.dirty = false; S.raceDraft = null; S.seasonDraft = null;
+  return true;
+}
+
+const ACTIONS = {
+  tab(el) { if (el.dataset.id === S.tab || !leaveForm()) return; S.tab = el.dataset.id; render(); window.scrollTo(0, 0); },
+  standings(el) { S.standingsTab = el.dataset.id; render(); },
+  'score-tab'(el) { S.scoreTab = el.dataset.id; render(); },
+  'pick-race'(el) { S.raceId = Number(el.dataset.id); render(); window.scrollTo(0, 0); },
+  refresh: () => refresh(),
+  restart: () => start(),
+  sync: () => run(syncSeason).then((ok) => { if (!ok) { progress(''); } }),
+  async logout() { if (!leaveForm()) return; await sb.auth.signOut({ scope: 'local' }); },
+  'save-race': () => run(() => saveRace(getRaceDraft(raceById(S.raceId)).ready_to_reveal), 'Tipp gespeichert.'),
+  'ready-race': () => { const next = !getRaceDraft(raceById(S.raceId)).ready_to_reveal; run(() => saveRace(next), next ? 'Gespeichert. Du bist bereit.' : '«Bereit» zurückgenommen.'); },
+  'save-season': () => run(() => saveSeason(getSeasonDraft().ready_to_reveal), 'Saison-Tipp gespeichert.'),
+  'ready-season': () => { const next = !getSeasonDraft().ready_to_reveal; run(() => saveSeason(next), next ? 'Gespeichert. Du bist bereit.' : '«Bereit» zurückgenommen.'); },
+  prefill(el) {
+    const type = el.dataset.id;
+    const key = type === 'drivers' ? 'driver_ranking' : 'constructor_ranking';
+    const d = getSeasonDraft();
+    const rest = entrants(type).map((x) => x.id).filter((id) => !d[key].includes(id));
+    d[key] = d[key].map((id) => id || rest.shift() || null);
+    setDirty(); render();
+  },
+  rate(el) {
+    const v = el.dataset.value;
+    run(async () => {
+      await q(sb.rpc('rate_race_pick', { p_prediction_id: Number(el.dataset.pred), p_pick: el.dataset.pick, p_correct: v === '' ? null : v === '1' }));
+      await loadAll();
+    });
+  },
+  'rate-bold'(el) {
+    const v = el.dataset.value;
+    run(async () => {
+      await q(sb.rpc('rate_bold_prediction', { p_prediction_id: Number(el.dataset.pred), p_index: Number(el.dataset.i), p_points: v === '' ? null : Number(v) }));
+      await loadAll();
+    });
+  },
+  override: (el) => openOverride({ user: el.dataset.user, round: el.dataset.round === '' ? null : Number(el.dataset.round), reason: el.dataset.reason }),
+  'close-modal': () => $modal.close(),
+  'del-override'(el) {
+    if (!confirm('Diese Korrektur entfernen? Danach gilt wieder der berechnete Wert.')) return;
+    run(async () => { await q(sb.from('score_overrides').delete().eq('id', Number(el.dataset.id))); await loadAll(); }, 'Korrektur entfernt.');
+  },
+};
+
+document.addEventListener('click', (ev) => {
+  const el = ev.target.closest('[data-act]');
+  if (el && !el.disabled) ACTIONS[el.dataset.act]?.(el);
+});
+
+const activeDraft = () => (S.tab === 'season' ? getSeasonDraft() : getRaceDraft(raceById(S.raceId)));
+
+// Texteingaben nur merken, nicht neu zeichnen
+document.addEventListener('input', (ev) => {
+  const el = ev.target;
+  if (el.tagName === 'SELECT') return;
+  if (el.dataset.pick) {
+    const v = el.value.trim();
+    activeDraft()[el.dataset.pick] = v === '' ? null : el.type === 'number' ? Math.min(30, Math.max(0, Math.round(Number(v)))) : el.value.trim();
+    setDirty();
+  } else if (el.dataset.bold) { getSeasonDraft().bold[Number(el.dataset.bold)] = el.value; setDirty(); }
+  else if (el.dataset.field === 'reveal_at') { activeDraft().reveal_at = localInputToIso(el.value); setDirty(); }
+});
+
+document.addEventListener('change', (ev) => {
+  const el = ev.target;
+  if (el.tagName !== 'SELECT') return;
+  if (el.dataset.change === 'race') {
+    if (!leaveForm()) { render(); return; }
+    S.raceId = Number(el.value); render(); return;
+  }
+  const value = el.value || null;
+  if (el.dataset.pick) {
+    const d = activeDraft();
+    const podium = ['p1', 'p2', 'p3'];
+    if (value && podium.includes(el.dataset.pick)) {
+      const twin = podium.find((k) => k !== el.dataset.pick && d[k] === value);
+      if (twin) d[twin] = d[el.dataset.pick]; // doppelter Fahrer: Plätze tauschen
+    }
+    d[el.dataset.pick] = value;
+  } else if (el.dataset.rank) {
+    const list = getSeasonDraft()[el.dataset.rank];
+    const i = Number(el.dataset.i);
+    const twin = value ? list.indexOf(value) : -1;
+    if (twin >= 0) list[twin] = list[i];
+    list[i] = value;
+  } else if (el.dataset.size) {
+    const d = getSeasonDraft();
+    const n = Number(el.value);
+    d[el.dataset.size] = Array.from({ length: n }, (_, i) => d[el.dataset.size][i] ?? null);
+    remember.set(el.dataset.size === 'driver_ranking' ? 'nDrivers' : 'nTeams', n);
+  } else if (el.dataset.field === 'visibility_mode') activeDraft().visibility_mode = value;
+  else return;
+  setDirty(); render();
+});
+
+document.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const form = ev.target;
+  const f = new FormData(form);
+  if (form.dataset.form === 'login') {
+    const btn = document.getElementById('login-btn');
+    const msg = document.getElementById('login-error');
+    btn.disabled = true; msg.textContent = '';
+    try { await q(sb.auth.signInWithPassword({ email: f.get('email').trim(), password: f.get('password') })); }
+    catch (e) { msg.textContent = errText(e); btn.disabled = false; }
+  } else if (form.dataset.form === 'override') saveOverride(form);
+  else if (form.dataset.form === 'settings') {
+    run(async () => {
+      await q(sb.from('app_settings').update({ active_season: Number(f.get('season')), race_tips_lock: f.get('lock'), test_season: f.get('test') ? Number(f.get('test')) : null }).eq('id', 1));
+      await loadAll();
+    }, 'Einstellungen gespeichert.');
+  } else if (form.dataset.form === 'profile') {
+    run(async () => {
+      if (!f.get('name').trim()) throw new Error('Bitte gib einen Namen ein.');
+      await q(sb.from('profiles').update({ display_name: f.get('name').trim(), avatar_color: f.get('color') }).eq('id', S.user.id));
+      await loadAll();
+    }, 'Profil gespeichert.');
+  }
+});
+
+window.addEventListener('beforeunload', (ev) => { if (S.dirty) ev.preventDefault(); });
+
+// Zurück auf der Seite: Stand der anderen Person nachladen
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && S.user && S.settings && !S.busy && !S.dirty && !$modal.open && S.tab !== 'settings' && Date.now() - S.loadedAt > 60000) refresh();
+});
+
+// ---------- Countdown ----------
+function tick() {
+  const box = document.getElementById('countdown');
+  if (!box) return;
+  const left = new Date(box.dataset.at).getTime() - Date.now();
+  if (left <= 0) { if (!S.busy) refresh(); return; }
+  const t = Math.floor(left / 1000);
+  const parts = { d: Math.floor(t / 86400), h: Math.floor(t / 3600) % 24, m: Math.floor(t / 60) % 60, s: t % 60 };
+  for (const k in parts) document.getElementById('cd-' + k).textContent = k === 'd' ? parts[k] : String(parts[k]).padStart(2, '0');
+  const lit = Math.max(0, 5 - parts.d);
+  [...document.getElementById('lights').children].forEach((el, i) => { el.style.background = i < lit ? 'var(--color-f1)' : ''; });
+}
+setInterval(tick, 1000);
+
+// =====================================================================
+// 10. START
+// =====================================================================
+
+(function init() {
+  if (typeof window.supabase === 'undefined' || !/^https?:\/\//.test(SUPABASE_URL) || SUPABASE_ANON_KEY.startsWith('DEIN_')) { render(); return; }
+  sb = window.supabase.createClient(SUPABASE_URL.trim().replace(/\/+$/, ''), SUPABASE_ANON_KEY.trim());
+  render();
+  // Supabase-Aufrufe nie direkt im Callback starten (kann blockieren), daher setTimeout.
+  sb.auth.onAuthStateChange((event, session) => setTimeout(() => {
+    const before = S.user?.id;
+    S.user = session?.user || null;
+    if (!S.user) {
+      Object.assign(S, { settings: null, races: [], racePreds: [], seasonPreds: [], overrides: [], standings: {}, raceDraft: null, seasonDraft: null, raceId: null, dirty: false, loading: false, loadError: '', tab: 'overview' });
+      if ($modal.open) $modal.close();
+      render();
+    } else if (S.user.id !== before) start();
+  }, 0));
+})();
+</script>
+</body>
+</html>
